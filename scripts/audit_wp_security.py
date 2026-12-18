@@ -185,9 +185,9 @@ def add_check(
 
 
 def mask_value(val: str) -> str:
-    if len(val) <= 6:
+    if not val:
         return "***"
-    return f"{val[:3]}...{val[-2:]} (len={len(val)})"
+    return f"*** (len={len(val)})"
 
 
 def normalize_body_hash(body: str, canary_path: str = "") -> str:
