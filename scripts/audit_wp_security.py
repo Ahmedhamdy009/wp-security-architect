@@ -31,6 +31,17 @@ USER_AGENT = "wp-security-architect/1.0 (+read-only security audit)"
 DEFAULT_TIMEOUT = 15
 # Every P1 finding must carry confirmed body evidence; unconfirmed 200 responses become INFO.
 P1_REQUIRES_CONFIRMATION = True
+SCOPE_NOTE = (
+    "External, unauthenticated surface check only. It cannot see authentication logic, "
+    "plugin or theme code, database contents, server configuration, or anything behind a login. "
+    "A PASS means the requests below looked fine, not that the site is secure. "
+    "Items marked unverified need manual confirmation before they are reported to anyone."
+)
+SEVERITY_LEGEND = (
+    "P1 = confirmed exploit-ready exposure or credential leak; "
+    "P2 = hardening gap; "
+    "P3 = hygiene. Every P1 must carry confirmed evidence; anything unconfirmed is INFO."
+)
 
 SENSITIVE_PATHS = [
     ("readme_html", "/readme.html", "P2", "WordPress version disclosure file"),
@@ -421,6 +432,26 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> Tuple[List[
     else:
         add_check(checks, "rest_index_exposure", "Exposure", "P3", "PASS", "Public /wp-json/ index restricted", f"HTTP {r_idx['status']}")
 
+    # 5c. Target CMS check
+    wp_detected = False
+    if r_login["status"] in (200, 301, 302, 403, 503) and (
+        "wp-login" in r_login["body"].lower()
+        or "cf-mitigated" in r_login["headers"]
+        or r_login["status"] in (200, 302)
+    ):
+        wp_detected = True
+    if r_idx["status"] == 200 and '"namespaces"' in r_idx["body"]:
+        wp_detected = True
+    add_check(
+        checks,
+        "target_cms",
+        "Availability",
+        "INFO",
+        "INFO",
+        "WordPress detected" if wp_detected else "target does not look like WordPress; path checks are not meaningful",
+        "Detected via /wp-json/ or /wp-login.php" if wp_detected else "Neither /wp-json/ nor /wp-login.php looked WordPress-shaped",
+    )
+
     # 6. Sitemap, robots.txt, privacy policy
     r_sm = http_request(base_url + "/sitemap.xml", method="HEAD", follow_redirects=False, timeout=timeout)
     r_smi = http_request(base_url + "/sitemap_index.xml", method="HEAD", follow_redirects=False, timeout=timeout)
@@ -591,6 +622,9 @@ def render_markdown(report: Dict[str, Any]) -> str:
         f"- **Canary:** `{report.get('canary_path', '')}` (`soft_404_host={report.get('soft_404_host', False)}`)",
         f"- **Summary:** `PASS={s['PASS']}` | `WARN={s['WARN']}` | `FAIL={s['FAIL']}` | `INFO={s['INFO']}`",
         "",
+        f"> **Scope:** {report.get('scope_note', SCOPE_NOTE)}",
+        f"> **Severity legend:** {report.get('severity_legend', SEVERITY_LEGEND)}",
+        "",
         "| Priority | Status | Category | Check | Detail | Evidence |",
         "| :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
@@ -629,6 +663,8 @@ def main() -> int:
         "canary_path": run_meta.get("canary_path", ""),
         "soft_404_host": run_meta.get("soft_404_host", False),
         "path_hashes": run_meta.get("path_hashes", {}),
+        "scope_note": SCOPE_NOTE,
+        "severity_legend": SEVERITY_LEGEND,
         "summary": summarize(checks),
         "checks": checks,
     }

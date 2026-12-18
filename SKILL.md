@@ -46,6 +46,12 @@ Inspect available tools and credentials before starting and select the highest-c
 | **Mode C — External Zero-Auth Audit** | Public URL only (no credentials) | Run `scripts/audit_wp_security.py`: check TLS/HSTS, security headers, `X-Powered-By`, `xmlrpc.php`, user enumeration, exposed static docs/backups, public REST config routes, `robots.txt`/`sitemap.xml`, DNS (`SPF`/`DKIM`/`DMARC`/`CAA`), and deliver a prioritized action table. |
 | **Mode D — Combined (Hybrid)** | Any mix of A + B + Cloudflare | Combine automated checks/fixes across every available layer and provide exact click-by-click steps only for human-gated actions (e.g., scanning a `2FA` QR code or pasting an external SMTP key). |
 
+### Reading a report
+- Do not upgrade an `INFO` to a finding.
+- Do not act on an unverified item without manual confirmation.
+- Quote the report's `scope_note` in any client-facing summary.
+- Treat any `rest_index_exposure` result as evidence about the index listing only (routes may still answer).
+
 ---
 
 ## Seven-Phase Universal Security Workflow
