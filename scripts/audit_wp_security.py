@@ -20,6 +20,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import ssl
 import sys
 import time
@@ -148,6 +149,56 @@ def http_request(
             "final_url": url,
             "error": str(exc),
         }
+
+
+def _same_site_host(origin_host: str, target_host: str) -> bool:
+    o = (origin_host or "").lower().lstrip(".")
+    t = (target_host or "").lower().lstrip(".")
+    return t == o or t == f"www.{o}" or o == f"www.{t}"
+
+
+def http_get_same_origin(
+    url: str,
+    timeout: int = DEFAULT_TIMEOUT,
+    max_bytes: int = 65_536,
+    max_hops: int = 3,
+) -> Dict[str, Any]:
+    """Follow 301/302/307/308 redirects strictly within the same host or its www variant."""
+    orig_host = urllib.parse.urlparse(url).hostname or ""
+    cur_url = url
+    for _ in range(max_hops + 1):
+        res = http_request(cur_url, method="GET", follow_redirects=False, timeout=timeout, max_bytes=max_bytes)
+        if res["status"] not in (301, 302, 307, 308):
+            return res
+        loc = res["headers"].get("location", "").strip()
+        if not loc:
+            return res
+        next_url = urllib.parse.urljoin(cur_url, loc)
+        next_host = urllib.parse.urlparse(next_url).hostname or ""
+        if not _same_site_host(orig_host, next_host):
+            return res
+        cur_url = next_url
+    return res
+
+
+def check_tls_expiry(base_url: str, timeout: int = DEFAULT_TIMEOUT) -> Optional[Dict[str, Any]]:
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return None
+    port = parsed.port or 443
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((parsed.hostname, port), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname=parsed.hostname) as ssock:
+                cert = ssock.getpeercert()
+        not_after = cert.get("notAfter") if cert else None
+        if not not_after:
+            return None
+        expiry = datetime.datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=datetime.timezone.utc)
+        days_left = (expiry - datetime.datetime.now(datetime.timezone.utc)).days
+        return {"days_left": days_left, "expires_utc": expiry.date().isoformat()}
+    except Exception as exc:
+        return {"error": str(exc)}
 
 
 def dns_doh_query(name: str, rtype: str, timeout: int = DEFAULT_TIMEOUT) -> List[str]:
@@ -280,16 +331,28 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
     # 2. Homepage & headers
     home = http_request(base_url + "/", method="GET", follow_redirects=True, timeout=timeout)
     hdrs = home["headers"]
-    add_check(
-        checks,
-        "homepage_status",
-        "Availability",
-        "P1",
-        "PASS" if home["status"] == 200 else "FAIL",
-        "Homepage responds with 200",
-        f"HTTP {home['status']}",
-        home["final_url"],
+    home_waf = home["status"] in (403, 503) and (
+        "cf-ray" in hdrs or hdrs.get("cf-mitigated", "").lower() == "challenge"
     )
+    if home["status"] == 200:
+        add_check(checks, "homepage_status", "Availability", "P1", "PASS", "Homepage responds with 200", f"HTTP {home['status']}", home["final_url"])
+    elif home_waf:
+        add_check(checks, "homepage_status", "Availability", "P1", "INFO", "Homepage challenged by WAF/edge", f"HTTP {home['status']} with WAF challenge header (not an outage)", home["final_url"])
+    else:
+        add_check(checks, "homepage_status", "Availability", "P1", "FAIL", "Homepage does not respond with 200", f"HTTP {home['status']}", home["final_url"])
+
+    tls_info = check_tls_expiry(base_url, timeout=timeout)
+    if tls_info is not None:
+        if "error" in tls_info:
+            add_check(checks, "tls_cert_expiry", "TLS", "P2", "WARN", "TLS certificate check failed", tls_info["error"])
+        else:
+            dleft = tls_info["days_left"]
+            if dleft < 14:
+                add_check(checks, "tls_cert_expiry", "TLS", "P1", "FAIL", f"TLS certificate expires in {dleft} day(s)", f"Expires {tls_info['expires_utc']}")
+            elif dleft < 30:
+                add_check(checks, "tls_cert_expiry", "TLS", "P2", "WARN", f"TLS certificate expires in {dleft} day(s)", f"Expires {tls_info['expires_utc']}")
+            else:
+                add_check(checks, "tls_cert_expiry", "TLS", "P2", "PASS", f"TLS certificate valid ({dleft} days left)", f"Expires {tls_info['expires_utc']}")
 
     xpb = hdrs.get("x-powered-by")
     if not xpb:
@@ -300,7 +363,14 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
     csp_val = hdrs.get("content-security-policy", "")
     for hname, prio, desc in REQUIRED_HEADERS:
         val = hdrs.get(hname)
-        if val:
+        if val and hname == "strict-transport-security":
+            m_age = re.search(r"max-age\s*=\s*(\d+)", val, re.I)
+            age_val = int(m_age.group(1)) if m_age else 0
+            if age_val >= 15_768_000:
+                add_check(checks, "header_strict_transport_security", "Headers", prio, "PASS", f"Header present: {hname}", desc, val[:140])
+            else:
+                add_check(checks, "header_strict_transport_security", "Headers", prio, "WARN", f"Weak HSTS max-age ({age_val}s)", "Recommend max-age=31536000 (1 year)", val[:140])
+        elif val:
             add_check(checks, f"header_{hname.replace('-', '_')}", "Headers", prio, "PASS", f"Header present: {hname}", desc, val[:140])
         elif hname == "x-frame-options" and "frame-ancestors" in csp_val.lower():
             add_check(checks, "header_x_frame_options", "Headers", prio, "PASS", "Frame protection covered by CSP frame-ancestors", "X-Frame-Options absent but CSP frame-ancestors is set", csp_val[:140])
@@ -320,9 +390,9 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
         "Found Turnstile widget markup" if has_turnstile else "Not detected on homepage (check contact/login pages manually)",
     )
 
-    # 3. Sensitive paths (GET + body signature + soft-404 canary verification)
+    # 3. Sensitive paths (GET + same-origin redirect follow + body signature + soft-404 canary verification)
     canary_path = f"/__wpsa-canary-{secrets.token_hex(4)}"
-    r_canary = http_request(base_url + canary_path, method="GET", follow_redirects=False, timeout=timeout, max_bytes=65_536)
+    r_canary = http_get_same_origin(base_url + canary_path, timeout=timeout, max_bytes=65_536)
     soft_404_host = r_canary["status"] == 200
     canary_hash = normalize_body_hash(r_canary["body"], canary_path) if soft_404_host else ""
     run_meta["canary_path"] = canary_path
@@ -333,7 +403,7 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
     for idx_p, (cid, path, prio, desc) in enumerate(SENSITIVE_PATHS):
         if budget_spent(len(SENSITIVE_PATHS) - idx_p):
             return checks, run_meta
-        r = http_request(base_url + path, method="GET", follow_redirects=False, timeout=timeout, max_bytes=65_536)
+        r = http_get_same_origin(base_url + path, timeout=timeout, max_bytes=65_536)
         st = r["status"]
         ctype = r["headers"].get("content-type", "").split(";")[0].strip()
         body = r["body"]
@@ -395,8 +465,8 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
     else:
         add_check(checks, "wp_login_protection", "Auth", "P1", "INFO", f"/wp-login.php returned HTTP {r_login['status']}", "Verify login path/challenge behavior")
 
-    # 5. User enumeration
-    r_users = http_request(base_url + "/wp-json/wp/v2/users", method="GET", follow_redirects=False, timeout=timeout)
+    # 5. User enumeration + oEmbed author-leak probe
+    r_users = http_get_same_origin(base_url + "/wp-json/wp/v2/users", timeout=timeout)
     if r_users["status"] in (401, 403, 404):
         add_check(checks, "user_enum_rest", "Auth", "P2", "PASS", "REST user enumeration blocked", f"HTTP {r_users['status']}")
     elif r_users["status"] == 200 and '"slug"' in r_users["body"]:
@@ -404,8 +474,15 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
     else:
         add_check(checks, "user_enum_rest", "Auth", "P2", "INFO", f"REST users returned HTTP {r_users['status']}", "Review manually if needed")
 
+    oembed_url = f"{base_url}/wp-json/oembed/1.0/embed?" + urllib.parse.urlencode({"url": base_url + "/"})
+    r_oembed = http_get_same_origin(oembed_url, timeout=timeout, max_bytes=16_384)
+    if r_oembed["status"] == 200 and '"author_name"' in r_oembed["body"]:
+        add_check(checks, "oembed_author_leak", "Auth", "P3", "INFO", "oEmbed endpoint exposes author_name", "Review whether author display name matches an admin login")
+    else:
+        add_check(checks, "oembed_author_leak", "Auth", "P3", "PASS", "oEmbed does not expose author_name on homepage", f"HTTP {r_oembed['status']}")
+
     # 5b. Public REST index exposure check (generic, read-only)
-    r_idx = http_request(base_url + "/wp-json/", method="GET", follow_redirects=False, timeout=timeout, max_bytes=6_000_000)
+    r_idx = http_get_same_origin(base_url + "/wp-json/", timeout=timeout, max_bytes=6_000_000)
     if r_idx["status"] == 200 and r_idx["body"]:
         try:
             idx_data = json.loads(r_idx["body"])
