@@ -9,7 +9,7 @@
  * Performs read-only checks on WordPress configuration, file permissions,
  * admin accounts, plugins/themes hygiene, backup archives, PHP files in
  * uploads/, and optional LMS/WooCommerce security flags when active.
- * Does NOT modify files, options, or database rows.
+ * Does not modify existing files, options or rows; creates nothing.
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -107,12 +107,14 @@ if ( ! empty( $found_active ) ) {
 	$add( 'P1', 'PASS', 'Risky File-Manager Plugins', 'None detected' );
 }
 
-// 4. PHP files inside wp-content/uploads
-$upload_dir = wp_upload_dir();
+// 4. PHP files inside wp-content/uploads (create_dir=false to stay strictly read-only)
+$upload_dir = wp_upload_dir( null, false );
 $base_dir   = isset( $upload_dir['basedir'] ) ? $upload_dir['basedir'] : '';
 $php_in_uploads = array();
 
-if ( $base_dir && is_dir( $base_dir ) ) {
+if ( ! $base_dir || ! is_dir( $base_dir ) ) {
+	$add( 'INFO', 'INFO', 'PHP Files in uploads/', 'uploads directory missing (skipped)' );
+} else {
 	$it = new RecursiveIteratorIterator(
 		new RecursiveDirectoryIterator( $base_dir, FilesystemIterator::SKIP_DOTS )
 	);
@@ -124,14 +126,13 @@ if ( $base_dir && is_dir( $base_dir ) ) {
 			}
 		}
 	}
+	$add(
+		'P1',
+		empty( $php_in_uploads ) ? 'PASS' : 'FAIL',
+		'PHP Files in uploads/',
+		empty( $php_in_uploads ) ? 'None found' : count( $php_in_uploads ) . '+ found (first: ' . basename( $php_in_uploads[0] ) . ')'
+	);
 }
-
-$add(
-	'P1',
-	empty( $php_in_uploads ) ? 'PASS' : 'FAIL',
-	'PHP Files in uploads/',
-	empty( $php_in_uploads ) ? 'None found' : count( $php_in_uploads ) . '+ found (first: ' . basename( $php_in_uploads[0] ) . ')'
-);
 
 // 5. Public backup directories check
 $backup_dirs = array(
