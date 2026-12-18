@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""
+wp-security-architect: Zero-dependency WordPress Security Auditor (stdlib only).
+
+Performs read-only external HTTP/TLS/header/path/DNS checks via Cloudflare DoH,
+and optionally audits WordPress REST API plugins, users, and custom Code Snippets
+when --wp-auth is enabled (credentials read strictly from environment variables).
+
+Usage:
+  python audit_wp_security.py https://example.com
+  python audit_wp_security.py https://example.com --json audit-report.json --md audit-report.md
+  WP_AUTH_USER=admin WP_AUTH_APP_PASS="xxxx xxxx" python audit_wp_security.py https://example.com --wp-auth
+"""
+
+import argparse
+import base64
+import datetime
+import json
+import os
+import re
+import ssl
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+USER_AGENT = "wp-security-architect/1.0 (+read-only security audit)"
+DEFAULT_TIMEOUT = 15
+
+SENSITIVE_PATHS = [
+    ("readme_html", "/readme.html", "P2", "WordPress version disclosure file"),
+    ("license_txt", "/license.txt", "P2", "WordPress license disclosure file"),
+    ("env_file", "/.env", "P1", "Environment secrets file"),
+    ("git_config", "/.git/config", "P1", "Git repository metadata"),
+    ("wp_config_bak", "/wp-config.php.bak", "P1", "WordPress config backup"),
+    ("xmlrpc_php", "/xmlrpc.php", "P2", "XML-RPC endpoint"),
+    ("wasmer_liveconfig", "/wp-json/wasmer/v1/liveconfig", "P1", "Wasmer liveconfig diagnostic route"),
+    ("plugin_elementor_readme", "/wp-content/plugins/elementor/readme.txt", "P2", "Elementor plugin readme"),
+    ("plugin_wpfm_readme", "/wp-content/plugins/wp-file-manager/readme.txt", "P2", "WP File Manager readme"),
+]
+
+REQUIRED_HEADERS = [
+    ("strict-transport-security", "P2", "HSTS enforces HTTPS"),
+    ("x-content-type-options", "P2", "Prevents MIME sniffing"),
+    ("x-frame-options", "P2", "Prevents clickjacking"),
+    ("referrer-policy", "P2", "Controls Referer header leakage"),
+    ("permissions-policy", "P3", "Restricts browser APIs"),
+    ("content-security-policy", "P3", "CSP mitigates XSS (start Report-Only)"),
+]
+
+RISKY_PLUGINS = {
+    "wp-file-manager",
+    "file-manager-advanced",
+    "wp-file-manager-pro",
+    "filester",
+    "ari-adminer",
+    "adminer",
+}
+
+SECRET_PATTERNS = [
+    (re.compile(r"""(?:define\s*\(\s*['"][A-Z0-9_]*(?:SECRET|KEY|TOKEN|PASS)[A-Z0-9_]*['"]\s*,\s*['"])([^'"]{8,})(['"])""", re.I), "hardcoded_secret_constant"),
+    (re.compile(r"""get_param\s*\(\s*['"](?:sync_key|api_key|token|secret|key)['"]\s*\)""", re.I), "url_param_secret_auth"),
+    (re.compile(r"""\$_GET\s*\[\s*['"](?:sync_key|api_key|token|secret|key)['"]\s*\]""", re.I), "get_superglobal_secret_auth"),
+    (re.compile(r"""(?:handle_full_site_backup|mock_backup|stub_backup)""", re.I), "potential_backup_stub"),
+]
+
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def make_ssl_context() -> ssl.SSLContext:
+    return ssl.create_default_context()
+
+
+def http_request(
+    url: str,
+    method: str = "GET",
+    headers: Optional[Dict[str, str]] = None,
+    follow_redirects: bool = False,
+    timeout: int = DEFAULT_TIMEOUT,
+    max_bytes: int = 200_000,
+) -> Dict[str, Any]:
+    req_headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
+    if headers:
+        req_headers.update(headers)
+
+    req = urllib.request.Request(url, method=method, headers=req_headers)
+    handlers: List[Any] = [urllib.request.HTTPSHandler(context=make_ssl_context())]
+    if not follow_redirects:
+        handlers.append(NoRedirectHandler())
+    opener = urllib.request.build_opener(*handlers)
+
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(max_bytes) if method != "HEAD" else b""
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return {
+                "ok": True,
+                "status": resp.status,
+                "headers": hdrs,
+                "body": raw.decode("utf-8", errors="replace"),
+                "final_url": resp.geturl(),
+                "error": None,
+            }
+    except urllib.error.HTTPError as e:
+        raw = b""
+        try:
+            raw = e.read(min(max_bytes, 65_536)) if method != "HEAD" else b""
+        except Exception:
+            pass
+        hdrs = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
+        return {
+            "ok": False,
+            "status": e.code,
+            "headers": hdrs,
+            "body": raw.decode("utf-8", errors="replace"),
+            "final_url": getattr(e, "url", url),
+            "error": None,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": 0,
+            "headers": {},
+            "body": "",
+            "final_url": url,
+            "error": str(exc),
+        }
+
+
+def dns_doh_query(name: str, rtype: str, timeout: int = DEFAULT_TIMEOUT) -> List[str]:
+    encoded = urllib.parse.urlencode({"name": name, "type": rtype})
+    url = f"https://cloudflare-dns.com/dns-query?{encoded}"
+    res = http_request(url, headers={"Accept": "application/dns-json"}, follow_redirects=True, timeout=timeout)
+    if res["status"] != 200 or not res["body"]:
+        return []
+    try:
+        data = json.loads(res["body"])
+        answers = data.get("Answer") or []
+        return [str(a.get("data", "")).strip() for a in answers if a.get("data")]
+    except json.JSONDecodeError:
+        return []
+
+
+def normalize_base_url(raw_url: str) -> Tuple[str, str]:
+    raw_url = raw_url.strip()
+    if not raw_url.startswith(("http://", "https://")):
+        raw_url = "https://" + raw_url
+    parsed = urllib.parse.urlparse(raw_url)
+    base = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+    host = parsed.hostname or parsed.netloc
+    apex = host[4:] if host.startswith("www.") else host
+    return base, apex
+
+
+def add_check(
+    checks: List[Dict[str, Any]],
+    check_id: str,
+    category: str,
+    priority: str,
+    status: str,
+    title: str,
+    detail: str,
+    evidence: str = "",
+) -> None:
+    checks.append({
+        "id": check_id,
+        "category": category,
+        "priority": priority,
+        "status": status,  # PASS | WARN | FAIL | INFO
+        "title": title,
+        "detail": detail,
+        "evidence": evidence,
+    })
+
+
+def mask_value(val: str) -> str:
+    if len(val) <= 6:
+        return "***"
+    return f"{val[:3]}...{val[-2:]} (len={len(val)})"
+
+
+def audit_external(base_url: str, apex_domain: str, timeout: int) -> List[Dict[str, Any]]:
+    checks: List[Dict[str, Any]] = []
+
+    # 1. HTTP -> HTTPS redirect
+    http_url = f"http://{urllib.parse.urlparse(base_url).netloc}/"
+    r_http = http_request(http_url, method="HEAD", follow_redirects=False, timeout=timeout)
+    loc = r_http["headers"].get("location", "")
+    if r_http["status"] in (301, 302, 307, 308) and loc.startswith("https://"):
+        add_check(checks, "tls_redirect", "TLS", "P2", "PASS", "HTTP redirects to HTTPS", f"{r_http['status']} -> {loc}")
+    elif r_http["status"] == 0:
+        add_check(checks, "tls_redirect", "TLS", "P2", "WARN", "HTTP redirect check failed", r_http["error"] or "No response")
+    else:
+        add_check(checks, "tls_redirect", "TLS", "P2", "FAIL", "HTTP does not cleanly redirect to HTTPS", f"Status {r_http['status']}, Location: {loc}")
+
+    # 2. Homepage & headers
+    home = http_request(base_url + "/", method="GET", follow_redirects=True, timeout=timeout)
+    hdrs = home["headers"]
+    add_check(
+        checks,
+        "homepage_status",
+        "Availability",
+        "P1",
+        "PASS" if home["status"] == 200 else "FAIL",
+        "Homepage responds with 200",
+        f"HTTP {home['status']}",
+        home["final_url"],
+    )
+
+    xpb = hdrs.get("x-powered-by")
+    if not xpb:
+        add_check(checks, "header_x_powered_by", "Headers", "P2", "PASS", "X-Powered-By header stripped", "Header absent")
+    else:
+        add_check(checks, "header_x_powered_by", "Headers", "P2", "WARN", "X-Powered-By header exposed", f"Value: {xpb}")
+
+    for hname, prio, desc in REQUIRED_HEADERS:
+        val = hdrs.get(hname)
+        if val:
+            add_check(checks, f"header_{hname.replace('-', '_')}", "Headers", prio, "PASS", f"Header present: {hname}", desc, val[:140])
+        else:
+            status = "INFO" if prio == "P3" else "WARN"
+            add_check(checks, f"header_{hname.replace('-', '_')}", "Headers", prio, status, f"Header missing: {hname}", desc)
+
+    # Turnstile indicator on homepage
+    has_turnstile = "cf-turnstile" in home["body"] or "challenges.cloudflare.com/turnstile" in home["body"]
+    add_check(
+        checks,
+        "turnstile_detected",
+        "Forms",
+        "P2",
+        "PASS" if has_turnstile else "INFO",
+        "Cloudflare Turnstile detected on homepage",
+        "Found Turnstile widget markup" if has_turnstile else "Not detected on homepage (check contact/login pages manually)",
+    )
+
+    # 3. Sensitive paths
+    for cid, path, prio, desc in SENSITIVE_PATHS:
+        r = http_request(base_url + path, method="HEAD", follow_redirects=False, timeout=timeout)
+        st = r["status"]
+        if st in (401, 403, 404, 410):
+            add_check(checks, f"path_{cid}", "Exposure", prio, "PASS", f"Blocked: {path}", desc, f"HTTP {st}")
+        elif st == 200:
+            # XML-RPC may return 405 on GET/HEAD or 200 if active
+            add_check(checks, f"path_{cid}", "Exposure", prio, "FAIL", f"Exposed: {path}", desc, f"HTTP {st}")
+        elif st == 405 and cid == "xmlrpc_php":
+            add_check(checks, f"path_{cid}", "Exposure", prio, "WARN", f"XML-RPC reachable: {path}", "Returned 405 to HEAD; consider blocking POST at edge", f"HTTP {st}")
+        elif st == 0:
+            add_check(checks, f"path_{cid}", "Exposure", prio, "WARN", f"Probe failed: {path}", r["error"] or "Network error")
+        else:
+            add_check(checks, f"path_{cid}", "Exposure", prio, "INFO", f"Non-standard response: {path}", desc, f"HTTP {st}")
+
+    # 4. Login page protection
+    r_login = http_request(base_url + "/wp-login.php", method="GET", follow_redirects=False, timeout=timeout)
+    cf_mit = r_login["headers"].get("cf-mitigated", "")
+    if cf_mit.lower() == "challenge" or (r_login["status"] in (403, 503) and "cf-ray" in r_login["headers"]):
+        add_check(checks, "wp_login_protection", "Auth", "P1", "PASS", "/wp-login.php protected by edge challenge", f"HTTP {r_login['status']}, cf-mitigated: {cf_mit or 'edge-block'}")
+    elif r_login["status"] == 200:
+        add_check(checks, "wp_login_protection", "Auth", "P1", "WARN", "/wp-login.php directly reachable", "Add Cloudflare Managed Challenge or host rate limit", f"HTTP {r_login['status']}")
+    else:
+        add_check(checks, "wp_login_protection", "Auth", "P1", "INFO", f"/wp-login.php returned HTTP {r_login['status']}", "Verify login path/challenge behavior")
+
+    # 5. User enumeration
+    r_users = http_request(base_url + "/wp-json/wp/v2/users", method="GET", follow_redirects=False, timeout=timeout)
+    if r_users["status"] in (401, 403, 404):
+        add_check(checks, "user_enum_rest", "Auth", "P2", "PASS", "REST user enumeration blocked", f"HTTP {r_users['status']}")
+    elif r_users["status"] == 200 and '"slug"' in r_users["body"]:
+        add_check(checks, "user_enum_rest", "Auth", "P2", "WARN", "REST user enumeration exposes usernames", "HTTP 200 on /wp-json/wp/v2/users (consider restricting for anonymous visitors)")
+    else:
+        add_check(checks, "user_enum_rest", "Auth", "P2", "INFO", f"REST users returned HTTP {r_users['status']}", "Review manually if needed")
+
+    # 6. Sitemap, robots.txt, privacy policy
+    r_sm = http_request(base_url + "/sitemap.xml", method="HEAD", follow_redirects=False, timeout=timeout)
+    r_smi = http_request(base_url + "/sitemap_index.xml", method="HEAD", follow_redirects=False, timeout=timeout)
+    if r_sm["status"] == 200 or (r_sm["status"] in (301, 302) and "sitemap" in r_sm["headers"].get("location", "")):
+        add_check(checks, "sitemap_xml", "SEO", "P3", "PASS", "/sitemap.xml resolves cleanly", f"HTTP {r_sm['status']} {r_sm['headers'].get('location', '')}".strip())
+    elif r_smi["status"] == 200:
+        add_check(checks, "sitemap_xml", "SEO", "P3", "INFO", "/sitemap.xml missing but /sitemap_index.xml works", "Consider adding 301 redirect from /sitemap.xml to /sitemap_index.xml")
+    else:
+        add_check(checks, "sitemap_xml", "SEO", "P3", "WARN", "No sitemap found", f"/sitemap.xml={r_sm['status']}, /sitemap_index.xml={r_smi['status']}")
+
+    r_robots = http_request(base_url + "/robots.txt", method="GET", follow_redirects=True, timeout=timeout)
+    add_check(
+        checks,
+        "robots_txt",
+        "SEO",
+        "P3",
+        "PASS" if r_robots["status"] == 200 else "WARN",
+        "robots.txt accessible",
+        f"HTTP {r_robots['status']}",
+    )
+
+    r_priv = http_request(base_url + "/privacy-policy/", method="HEAD", follow_redirects=True, timeout=timeout)
+    add_check(
+        checks,
+        "privacy_policy",
+        "Privacy",
+        "P3",
+        "PASS" if r_priv["status"] == 200 else "WARN",
+        "Privacy Policy page accessible",
+        f"HTTP {r_priv['status']}",
+    )
+
+    # 7. DNS Security (DoH)
+    txt_apex = dns_doh_query(apex_domain, "TXT", timeout=timeout)
+    spf_records = [r for r in txt_apex if "v=spf1" in r.lower()]
+    if spf_records:
+        add_check(checks, "dns_spf", "DNS", "P2", "PASS", "SPF record present", spf_records[0][:160])
+    else:
+        add_check(checks, "dns_spf", "DNS", "P2", "WARN", "SPF record missing", f"No v=spf1 TXT record on {apex_domain}")
+
+    dmarc_records = dns_doh_query(f"_dmarc.{apex_domain}", "TXT", timeout=timeout)
+    if not dmarc_records:
+        add_check(checks, "dns_dmarc", "DNS", "P2", "FAIL", "DMARC record missing", f"No _dmarc.{apex_domain} TXT record")
+    else:
+        dmarc_val = dmarc_records[0]
+        if "p=reject" in dmarc_val.lower():
+            add_check(checks, "dns_dmarc", "DNS", "P2", "PASS", "DMARC enforcing reject policy", dmarc_val[:160])
+        elif "p=quarantine" in dmarc_val.lower():
+            add_check(checks, "dns_dmarc", "DNS", "P2", "PASS", "DMARC enforcing quarantine policy", dmarc_val[:160])
+        else:
+            add_check(checks, "dns_dmarc", "DNS", "P2", "WARN", "DMARC in monitor-only mode (p=none)", "Upgrade to p=quarantine after verifying outbound SMTP/DKIM", dmarc_val[:160])
+
+    caa_records = dns_doh_query(apex_domain, "CAA", timeout=timeout)
+    if caa_records:
+        add_check(checks, "dns_caa", "DNS", "P2", "PASS", "CAA record present", ", ".join(caa_records)[:160])
+    else:
+        add_check(checks, "dns_caa", "DNS", "P2", "WARN", "CAA record missing", f"Add CAA record (e.g., 0 issue \"letsencrypt.org\") on {apex_domain}")
+
+    mx_records = dns_doh_query(apex_domain, "MX", timeout=timeout)
+    if mx_records:
+        add_check(checks, "dns_mx", "DNS", "P3", "PASS", "MX records present", ", ".join(mx_records)[:160])
+    else:
+        add_check(checks, "dns_mx", "DNS", "P3", "INFO", "No MX records on apex", "Normal if domain does not receive email")
+
+    return checks
+
+
+def audit_wp_auth(base_url: str, timeout: int) -> List[Dict[str, Any]]:
+    checks: List[Dict[str, Any]] = []
+    user = os.environ.get("WP_AUTH_USER", "").strip()
+    app_pass = os.environ.get("WP_AUTH_APP_PASS", "").strip()
+
+    if not user or not app_pass:
+        add_check(
+            checks,
+            "wp_auth_skipped",
+            "WordPress Auth",
+            "INFO",
+            "INFO",
+            "--wp-auth enabled but env vars missing",
+            "Set WP_AUTH_USER and WP_AUTH_APP_PASS to run authenticated plugin/snippet audit",
+        )
+        return checks
+
+    token = base64.b64encode(f"{user}:{app_pass}".encode("utf-8")).decode("ascii")
+    auth_hdr = {"Authorization": f"Basic {token}"}
+
+    # Plugins audit
+    r_plugins = http_request(base_url + "/wp-json/wp/v2/plugins", headers=auth_hdr, follow_redirects=True, timeout=timeout)
+    if r_plugins["status"] == 200:
+        try:
+            plugins = json.loads(r_plugins["body"])
+            risky_active = []
+            risky_inactive = []
+            for p in plugins:
+                slug = str(p.get("plugin", "")).split("/")[0].lower()
+                st = str(p.get("status", "")).lower()
+                if slug in RISKY_PLUGINS:
+                    if st == "active":
+                        risky_active.append(slug)
+                    else:
+                        risky_inactive.append(slug)
+            add_check(checks, "wp_plugins_inventory", "WordPress Auth", "INFO", "PASS", f"Audited {len(plugins)} plugins", "Plugin inventory retrieved via REST API")
+            if risky_active:
+                add_check(checks, "wp_risky_plugins_active", "WordPress Auth", "P1", "FAIL", "Active file-manager/DB-admin plugin(s)", f"Active: {', '.join(risky_active)}")
+            elif risky_inactive:
+                add_check(checks, "wp_risky_plugins_inactive", "WordPress Auth", "P2", "WARN", "Inactive risky plugin(s) still on disk", f"Delete when unused: {', '.join(risky_inactive)}")
+            else:
+                add_check(checks, "wp_risky_plugins", "WordPress Auth", "P1", "PASS", "No risky file-manager plugins found", "Clean")
+        except json.JSONDecodeError:
+            add_check(checks, "wp_plugins_inventory", "WordPress Auth", "INFO", "WARN", "Could not parse plugins JSON", "Unexpected response")
+    else:
+        add_check(checks, "wp_plugins_inventory", "WordPress Auth", "INFO", "WARN", f"Plugins endpoint returned HTTP {r_plugins['status']}", "Verify account role/application password")
+
+    # Code Snippets audit (read-only, masks secrets)
+    r_snips = http_request(base_url + "/wp-json/code-snippets/v1/snippets", headers=auth_hdr, follow_redirects=True, timeout=timeout)
+    if r_snips["status"] == 200:
+        try:
+            snippets = json.loads(r_snips["body"])
+            findings: List[str] = []
+            for s in snippets:
+                if not s.get("active"):
+                    continue
+                sid = s.get("id")
+                name = s.get("name", f"Snippet {sid}")
+                code = str(s.get("code", ""))
+                for pattern, label in SECRET_PATTERNS:
+                    m = pattern.search(code)
+                    if m:
+                        if label == "hardcoded_secret_constant":
+                            findings.append(f"Snippet #{sid} ({name}): {label} -> {mask_value(m.group(1))}")
+                        else:
+                            findings.append(f"Snippet #{sid} ({name}): {label}")
+            if findings:
+                add_check(checks, "wp_snippets_audit", "Code Snippets", "P1", "WARN", f"Review {len(findings)} snippet pattern(s)", "; ".join(findings))
+            else:
+                add_check(checks, "wp_snippets_audit", "Code Snippets", "P1", "PASS", f"Audited {len(snippets)} snippets with no static secret alerts", "Clean")
+        except json.JSONDecodeError:
+            add_check(checks, "wp_snippets_audit", "Code Snippets", "INFO", "WARN", "Could not parse snippets JSON", "Unexpected response")
+    else:
+        add_check(checks, "wp_snippets_audit", "Code Snippets", "INFO", "INFO", "Code Snippets REST API not available", f"HTTP {r_snips['status']}")
+
+    return checks
+
+
+def summarize(checks: List[Dict[str, Any]]) -> Dict[str, int]:
+    counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "INFO": 0}
+    for c in checks:
+        counts[c["status"]] = counts.get(c["status"], 0) + 1
+    return counts
+
+
+def render_markdown(report: Dict[str, Any]) -> str:
+    s = report["summary"]
+    lines = [
+        f"# WordPress Security Audit — `{report['target']}`",
+        "",
+        f"- **Generated (UTC):** `{report['timestamp']}`",
+        f"- **Mode:** `{report['mode']}`",
+        f"- **Summary:** `PASS={s['PASS']}` | `WARN={s['WARN']}` | `FAIL={s['FAIL']}` | `INFO={s['INFO']}`",
+        "",
+        "| Priority | Status | Category | Check | Detail | Evidence |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for c in report["checks"]:
+        ev = c["evidence"].replace("|", "\\|")
+        det = c["detail"].replace("|", "\\|")
+        lines.append(f"| `{c['priority']}` | **{c['status']}** | {c['category']} | {c['title']} | {det} | `{ev}` |" if ev else f"| `{c['priority']}` | **{c['status']}** | {c['category']} | {c['title']} | {det} | — |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Zero-dependency WordPress security auditor.")
+    parser.add_argument("url", help="Target WordPress site URL (e.g. https://example.com)")
+    parser.add_argument("--wp-auth", action="store_true", help="Enable authenticated WP REST API checks via WP_AUTH_USER & WP_AUTH_APP_PASS env vars")
+    parser.add_argument("--json", dest="json_out", help="Write full JSON report to this path")
+    parser.add_argument("--md", dest="md_out", help="Write Markdown report to this path")
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help=f"HTTP timeout in seconds (default: {DEFAULT_TIMEOUT})")
+    args = parser.parse_args()
+
+    base_url, apex_domain = normalize_base_url(args.url)
+    checks = audit_external(base_url, apex_domain, args.timeout)
+    if args.wp_auth:
+        checks.extend(audit_wp_auth(base_url, args.timeout))
+
+    report = {
+        "tool": "wp-security-architect",
+        "version": "1.0.0",
+        "target": base_url,
+        "apex_domain": apex_domain,
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "mode": "external+wp-auth" if args.wp_auth else "external",
+        "summary": summarize(checks),
+        "checks": checks,
+    }
+
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, ensure_ascii=False)
+
+    md_text = render_markdown(report)
+    if args.md_out:
+        with open(args.md_out, "w", encoding="utf-8") as f:
+            f.write(md_text)
+
+    s = report["summary"]
+    print(f"Target: {base_url} ({report['mode']})")
+    print(f"Summary: PASS={s['PASS']} WARN={s['WARN']} FAIL={s['FAIL']} INFO={s['INFO']}")
+    for c in checks:
+        if c["status"] in ("FAIL", "WARN"):
+            print(f"  [{c['priority']}] {c['status']}: {c['title']} — {c['detail']}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

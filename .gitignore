@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Secrets & local configs
+.env
+.env.*
+*.key
+*.pem
+credentials*.json
+auth*.json
+
+# Generated audit outputs
+audit-report*.json
+audit-report*.md
+verify-report*.md
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
