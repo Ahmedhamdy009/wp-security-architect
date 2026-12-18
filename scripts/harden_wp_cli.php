@@ -4,9 +4,11 @@
  *
  * Run via:
  *   wp eval-file scripts/harden_wp_cli.php
+ *   wp eval-file scripts/harden_wp_cli.php -- --report=json
  *
- * Performs read-only checks on WordPress configuration, admin accounts,
- * plugins/themes hygiene, backup archives, and PHP files in uploads/.
+ * Performs read-only checks on WordPress configuration, file permissions,
+ * admin accounts, plugins/themes hygiene, backup archives, PHP files in
+ * uploads/, and optional LMS/WooCommerce security flags when active.
  * Does NOT modify files, options, or database rows.
  */
 
@@ -33,8 +35,30 @@ $add( 'INFO', 'INFO', 'WordPress Version', $wp_version );
 $disallow_edit = defined( 'DISALLOW_FILE_EDIT' ) && DISALLOW_FILE_EDIT;
 $add( 'P2', $disallow_edit ? 'PASS' : 'WARN', 'DISALLOW_FILE_EDIT', $disallow_edit ? 'Enabled' : 'Disabled in wp-config.php' );
 
+$wp_debug      = defined( 'WP_DEBUG' ) && WP_DEBUG;
 $debug_display = defined( 'WP_DEBUG_DISPLAY' ) && WP_DEBUG_DISPLAY;
-$add( 'P2', $debug_display ? 'WARN' : 'PASS', 'WP_DEBUG_DISPLAY', $debug_display ? 'Enabled (may leak stack traces)' : 'Disabled' );
+if ( $wp_debug && $debug_display ) {
+	$add( 'P2', 'WARN', 'WP_DEBUG_DISPLAY', 'WP_DEBUG and WP_DEBUG_DISPLAY are both enabled (may leak stack traces)' );
+} elseif ( ! $wp_debug && $debug_display ) {
+	$add( 'P2', 'PASS', 'WP_DEBUG_DISPLAY', 'WP_DEBUG is false (set WP_DEBUG_DISPLAY false explicitly for defense in depth)' );
+} else {
+	$add( 'P2', 'PASS', 'WP_DEBUG_DISPLAY', 'Disabled' );
+}
+
+$wp_config_path = ABSPATH . 'wp-config.php';
+if ( ! file_exists( $wp_config_path ) ) {
+	$wp_config_path = dirname( ABSPATH ) . '/wp-config.php';
+}
+if ( file_exists( $wp_config_path ) ) {
+	$perms = substr( sprintf( '%o', fileperms( $wp_config_path ) ), -3 );
+	$world_readable = ( intval( substr( $perms, -1 ) ) >= 4 );
+	$add(
+		'P2',
+		$world_readable ? 'WARN' : 'PASS',
+		'wp-config.php Permissions',
+		$world_readable ? "$perms (world-readable; recommend 640 or 600)" : "$perms (restricted)"
+	);
+}
 
 // 2. Administrator accounts
 $admins = get_users( array( 'role' => 'administrator', 'fields' => array( 'user_login', 'user_email' ) ) );
@@ -100,6 +124,7 @@ $add(
 $backup_dirs = array(
 	WP_CONTENT_DIR . '/ai1wm-backups',
 	WP_CONTENT_DIR . '/updraft',
+	WP_CONTENT_DIR . '/wpvividbackups',
 	WP_CONTENT_DIR . '/backups',
 );
 $backup_hits = array();
@@ -119,9 +144,33 @@ $add(
 	empty( $backup_hits ) ? 'None in standard public folders' : implode( ', ', $backup_hits ) . ' (verify directory access is blocked)'
 );
 
-// Output summary
-echo "\n=== wp-security-architect: WP-CLI Read-Only Audit ===\n";
-foreach ( $findings as $f ) {
-	echo sprintf( "[%s] %-4s | %s: %s\n", $f['priority'], $f['status'], $f['title'], $f['detail'] );
+// 6. Optional LMS / E-Commerce security snapshot (runs only when active)
+if ( get_option( 'tutor_option' ) !== false ) {
+	$tutor_opt = (array) get_option( 'tutor_option', array() );
+	$pub_prof  = isset( $tutor_opt['enable_public_profile'] ) ? $tutor_opt['enable_public_profile'] : 'unset';
+	$add( 'P3', ( 'off' === $pub_prof || empty( $pub_prof ) ) ? 'PASS' : 'INFO', 'LMS Public Profiles (Tutor LMS)', "enable_public_profile=$pub_prof" );
+	$inst_reg  = isset( $tutor_opt['enable_become_instructor_btn'] ) ? $tutor_opt['enable_become_instructor_btn'] : 'unset';
+	$add( 'P2', ( 'off' === $inst_reg || empty( $inst_reg ) ) ? 'PASS' : 'INFO', 'LMS Instructor Self-Signup', "enable_become_instructor_btn=$inst_reg" );
 }
-echo "\n";
+
+if ( class_exists( 'WooCommerce' ) ) {
+	$guest_co = get_option( 'woocommerce_enable_guest_checkout', 'unset' );
+	$add( 'P3', 'INFO', 'WooCommerce Guest Checkout', "woocommerce_enable_guest_checkout=$guest_co" );
+}
+
+$default_role = get_option( 'default_role', 'subscriber' );
+$add( 'P1', ( 'subscriber' === $default_role || 'customer' === $default_role ) ? 'PASS' : 'WARN', 'Default User Role', $default_role );
+
+// Output summary (supports optional -- --report=json)
+$cli_args = isset( $args ) && is_array( $args ) ? $args : array();
+$want_json = in_array( '--report=json', $cli_args, true );
+
+if ( $want_json ) {
+	echo wp_json_encode( array( 'findings' => $findings ), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES ) . "\n";
+} else {
+	echo "\n=== wp-security-architect: WP-CLI Read-Only Audit ===\n";
+	foreach ( $findings as $f ) {
+		echo sprintf( "[%s] %-4s | %s: %s\n", $f['priority'], $f['status'], $f['title'], $f['detail'] );
+	}
+	echo "\n";
+}

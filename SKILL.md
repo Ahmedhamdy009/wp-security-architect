@@ -1,7 +1,7 @@
 ---
 name: wp-security-architect
 description: "Universal, model-agnostic WordPress security auditing and hardening skill for ANY WordPress website on ANY hosting stack (Shared/Hostinger/cPanel/LiteSpeed, Managed WP, VPS/Nginx/Apache, or Serverless/Wasmer Edge). Adapts automatically across 4 access modes: Mode A (SSH + WP-CLI), Mode B (WP REST API / Elementor MCP / Cloudflare API), Mode C (External Zero-Auth Audit), and Combined Mode. Enforces a strict read-only-first protocol, false-positive filtering, hosting-aware tooling (never recommending heavy DB/CPU plugins on constrained serverless hosts), backup-first approvals, and before/after live verification reports."
-version: "1.0.0"
+version: "1.1.0"
 license: MIT
 compatibility:
   models: ["Gemini", "Claude", "GPT/Codex", "DeepSeek", "Llama", "Any Frontier LLM"]
@@ -51,9 +51,9 @@ Inspect available tools and credentials before starting and select the highest-c
 ## Seven-Phase Universal Security Workflow
 
 ### Phase 1: Baseline Reconnaissance (Strictly Read-Only)
-1. Run `python scripts/audit_wp_security.py <url> --json --md audit-report.md` (add `--auth-env` only when authorized credentials are supplied via environment variables).
+1. Run `python scripts/audit_wp_security.py <url> --json audit-report.json --md audit-report.md` (add `--wp-auth` only when authorized credentials are supplied via environment variables).
 2. Classify the hosting stack from response headers, plugin inventory, and server behavior (`Hostinger/LiteSpeed`, `cPanel/Apache`, `Nginx/VPS`, `Wasmer Edge/Serverless`, `Cloudflare` proxy).
-3. Consult `references/hosting-matrix.md` to decide which controls belong at the Edge vs Web Server vs WordPress Plugin layer.
+3. Consult `references/hosting-matrix.md` to decide which controls belong at the Edge vs Web Server vs WordPress Plugin layer. If the site runs an LMS, membership, or e-commerce stack (`Tutor LMS`, `LearnDash`, `WooCommerce`), also consult the optional module `references/lms-and-ecommerce-security.md`.
 
 ### Phase 2: False-Positive Triage & Secret Review
 Before escalating any finding (especially when reviewing third-party AI or automated scan reports):
@@ -87,6 +87,6 @@ Read `references/cloudflare-rules-library.md`:
 3. Publish bilingual/localized `Privacy Policy` pages linked in the footer near forms, fix broken external/social links, and redirect `/sitemap.xml` -> `/sitemap_index.xml` (`301`).
 
 ### Phase 7: Before/After Live Verification & Handover Report
-1. Run `python scripts/verify_wp_fixes.py --before audit-report.json --url <url> --md verification-report.md`.
+1. Run `python scripts/verify_wp_fixes.py <url> --before audit-report.json --md verification-report.md`.
 2. Confirm every production route (`/` and localized equivalents, blog, single posts, forms, login challenge) still returns expected status codes with zero regressions.
 3. Deliver a concise client/reviewer handover `.md` report (with **zero secrets**) and a personal migration/maintenance runbook `.txt` note.

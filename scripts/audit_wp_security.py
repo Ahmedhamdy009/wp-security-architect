@@ -38,6 +38,9 @@ SENSITIVE_PATHS = [
     ("wasmer_liveconfig", "/wp-json/wasmer/v1/liveconfig", "P1", "Wasmer liveconfig diagnostic route"),
     ("plugin_elementor_readme", "/wp-content/plugins/elementor/readme.txt", "P2", "Elementor plugin readme"),
     ("plugin_wpfm_readme", "/wp-content/plugins/wp-file-manager/readme.txt", "P2", "WP File Manager readme"),
+    ("backup_wpvivid_dir", "/wp-content/wpvividbackups/", "P1", "WPvivid backup directory (check Nginx deny rule)"),
+    ("backup_updraft_dir", "/wp-content/updraft/", "P1", "UpdraftPlus backup directory (check Nginx deny rule)"),
+    ("backup_ai1wm_dir", "/wp-content/ai1wm-backups/", "P1", "AI1WM backup directory (check Nginx deny rule)"),
 ]
 
 REQUIRED_HEADERS = [
@@ -273,14 +276,15 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> List[Dict[s
         add_check(checks, "user_enum_rest", "Auth", "P2", "INFO", f"REST users returned HTTP {r_users['status']}", "Review manually if needed")
 
     # 5b. Public REST index exposure check (generic, read-only)
-    r_idx = http_request(base_url + "/wp-json/", method="GET", follow_redirects=False, timeout=timeout, max_bytes=1_000_000)
+    r_idx = http_request(base_url + "/wp-json/", method="GET", follow_redirects=False, timeout=timeout, max_bytes=6_000_000)
     if r_idx["status"] == 200 and r_idx["body"]:
         try:
             idx_data = json.loads(r_idx["body"])
             ns_list = idx_data.get("namespaces") or []
+            payload_kb = round(len(r_idx["body"].encode("utf-8", errors="ignore")) / 1024, 1)
             sensitive_ns = [
                 n for n in ns_list
-                if any(tok in n.lower() for tok in ("code-snippets", "ai1wm", "mcp", "sync", "wasmer", "wp-2fa", "wp-site-health", "fluent-smtp"))
+                if any(tok in n.lower() for tok in ("code-snippets", "ai1wm", "mcp", "sync", "wasmer", "wp-2fa", "wp-site-health", "fluent-smtp", "wordfence", "wp-super-cache"))
             ]
             if sensitive_ns:
                 add_check(
@@ -289,7 +293,7 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> List[Dict[s
                     "Exposure",
                     "P3",
                     "INFO",
-                    f"Public /wp-json/ lists {len(ns_list)} namespaces ({len(sensitive_ns)} internal)",
+                    f"Public /wp-json/ lists {len(ns_list)} namespaces ({len(sensitive_ns)} internal, {payload_kb} KB)",
                     "Consider filtering rest_index for unauthenticated visitors",
                     ", ".join(sensitive_ns[:8]),
                 )
@@ -300,11 +304,11 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> List[Dict[s
                     "Exposure",
                     "P3",
                     "PASS",
-                    f"Public /wp-json/ index minimized ({len(ns_list)} namespaces)",
+                    f"Public /wp-json/ index minimized ({len(ns_list)} namespaces, {payload_kb} KB)",
                     "No internal/admin namespaces advertised to anonymous callers",
                 )
         except json.JSONDecodeError:
-            add_check(checks, "rest_index_exposure", "Exposure", "P3", "INFO", "Could not parse /wp-json/ index JSON", "Non-JSON response")
+            add_check(checks, "rest_index_exposure", "Exposure", "P3", "INFO", "Could not parse /wp-json/ index JSON", "Non-JSON or truncated response")
     else:
         add_check(checks, "rest_index_exposure", "Exposure", "P3", "PASS", "Public /wp-json/ index restricted", f"HTTP {r_idx['status']}")
 
@@ -340,17 +344,23 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> List[Dict[s
         f"HTTP {r_priv['status']}",
     )
 
-    # 7. DNS Security (DoH)
+    # 7. DNS Security (DoH) — detect wildcard/staging domains to avoid false alarms
+    is_staging_dns = any(apex_domain.lower().endswith(sfx) for sfx in (".sslip.io", ".nip.io", ".xip.io", ".local", ".test"))
     txt_apex = dns_doh_query(apex_domain, "TXT", timeout=timeout)
     spf_records = [r for r in txt_apex if "v=spf1" in r.lower()]
     if spf_records:
         add_check(checks, "dns_spf", "DNS", "P2", "PASS", "SPF record present", spf_records[0][:160])
+    elif is_staging_dns:
+        add_check(checks, "dns_spf", "DNS", "P2", "INFO", "SPF check deferred (staging/wildcard domain)", f"Configure v=spf1 once production domain replaces {apex_domain}")
     else:
         add_check(checks, "dns_spf", "DNS", "P2", "WARN", "SPF record missing", f"No v=spf1 TXT record on {apex_domain}")
 
     dmarc_records = dns_doh_query(f"_dmarc.{apex_domain}", "TXT", timeout=timeout)
     if not dmarc_records:
-        add_check(checks, "dns_dmarc", "DNS", "P2", "FAIL", "DMARC record missing", f"No _dmarc.{apex_domain} TXT record")
+        if is_staging_dns:
+            add_check(checks, "dns_dmarc", "DNS", "P2", "INFO", "DMARC check deferred (staging/wildcard domain)", f"Configure _dmarc once production domain replaces {apex_domain}")
+        else:
+            add_check(checks, "dns_dmarc", "DNS", "P2", "FAIL", "DMARC record missing", f"No _dmarc.{apex_domain} TXT record")
     else:
         dmarc_val = dmarc_records[0]
         if "p=reject" in dmarc_val.lower():
@@ -363,6 +373,8 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> List[Dict[s
     caa_records = dns_doh_query(apex_domain, "CAA", timeout=timeout)
     if caa_records:
         add_check(checks, "dns_caa", "DNS", "P2", "PASS", "CAA record present", ", ".join(caa_records)[:160])
+    elif is_staging_dns:
+        add_check(checks, "dns_caa", "DNS", "P2", "INFO", "CAA check deferred (staging/wildcard domain)", f"Add CAA record once production domain replaces {apex_domain}")
     else:
         add_check(checks, "dns_caa", "DNS", "P2", "WARN", "CAA record missing", f"Add CAA record (e.g., 0 issue \"letsencrypt.org\") on {apex_domain}")
 
