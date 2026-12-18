@@ -97,6 +97,9 @@ def main() -> int:
         before_report = json.load(f)
 
     base_url, apex_domain = auditor.normalize_base_url(args.url)
+    if args.wp_auth and base_url.startswith("http://"):
+        print("refusing to send application passwords over plain HTTP; use https://", file=sys.stderr)
+        return 2
     after_checks, _ = auditor.audit_external(base_url, apex_domain, args.timeout)
     if args.wp_auth:
         after_checks.extend(auditor.audit_wp_auth(base_url, args.timeout))
