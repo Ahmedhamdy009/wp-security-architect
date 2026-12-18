@@ -381,7 +381,7 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> Tuple[List[
                     "P3",
                     "INFO",
                     f"Public /wp-json/ lists {len(ns_list)} namespaces ({len(sensitive_ns)} internal, {payload_kb} KB)",
-                    "Consider filtering rest_index for unauthenticated visitors",
+                    "Consider filtering rest_index for unauthenticated visitors (this hides names only; restrict routes directly)",
                     ", ".join(sensitive_ns[:8]),
                 )
             else:
@@ -390,10 +390,32 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> Tuple[List[
                     "rest_index_exposure",
                     "Exposure",
                     "P3",
-                    "PASS",
-                    f"Public /wp-json/ index minimized ({len(ns_list)} namespaces, {payload_kb} KB)",
-                    "No internal/admin namespaces advertised to anonymous callers",
+                    "INFO",
+                    f"index hides internal namespaces ({len(ns_list)} listed, {payload_kb} KB; routes may still answer)",
+                    "Hiding names from /wp-json/ does not block direct route requests",
                 )
+
+            # Probe indexed namespace routes directly (capped at 40 alphabetically for determinism)
+            sample_ns = sorted(str(n).strip("/") for n in ns_list if str(n).strip("/"))[:40]
+            reachable = []
+            statuses_preview = []
+            for ns in sample_ns:
+                r_ns = http_request(f"{base_url}/wp-json/{ns}/", method="GET", follow_redirects=False, timeout=timeout, max_bytes=4096)
+                if r_ns["status"] not in (0, 404):
+                    if r_ns["status"] == 200:
+                        reachable.append(ns)
+                    if len(statuses_preview) < 8:
+                        statuses_preview.append(f"{ns}={r_ns['status']}")
+            add_check(
+                checks,
+                "rest_routes_reachable",
+                "Exposure",
+                "P3",
+                "INFO",
+                f"{len(reachable)} of {len(sample_ns)} indexed namespaces answer 200 at their route",
+                "Verify each reachable route enforces authentication where data is private",
+                ", ".join(statuses_preview),
+            )
         except json.JSONDecodeError:
             add_check(checks, "rest_index_exposure", "Exposure", "P3", "INFO", "Could not parse /wp-json/ index JSON", "Non-JSON or truncated response")
     else:

@@ -65,7 +65,7 @@ Use this prioritized checklist to audit any WordPress site systematically withou
 - [ ] **State-changing routes accept `POST`/`PUT`/`DELETE` only** — Never register `GET` on routes that trigger backups, purge caches, block IPs, upload files, or mutate content (prevents accidental triggers via links, crawlers, or prefetching).
 - [ ] **Audit `permission_callback` on every custom route** — Verify every non-public route enforces a real auth/capability check (no omitted callback and no accidental `__return_true` on data or write endpoints).
 - [ ] **Header-only API key authentication** — Reject secrets passed via URL query strings (`?sync_key=`, `?token=`, `?api_key=`). Compare header secrets with `hash_equals()`.
-- [ ] **Filter anonymous `/wp-json/` index discovery** — Use the `rest_index` filter (only when `! is_user_logged_in()`) to strip internal/sensitive namespaces (sync APIs, MCP, Code Snippets, backup plugins, hosting diagnostics) from the public directory without breaking authenticated clients or direct auth-gated routes.
+- [ ] **Filter anonymous `/wp-json/` index discovery** — Use the `rest_index` filter (only when `! is_user_logged_in()`) to strip internal/sensitive namespaces (sync APIs, MCP, Code Snippets, backup plugins, hosting diagnostics) from the public directory without breaking authenticated clients or direct auth-gated routes — this hides names only; the routes still answer, so restrict the route itself.
 - [ ] **Validate outbound demo / portfolio links** — Check all external showcase links for valid TLS certificates (no expired certs or hostname mismatches).
 
 ---
