@@ -22,6 +22,7 @@ import re
 import secrets
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -252,9 +253,17 @@ def path_signature(cid: str, body: str, content_type: str, host: str = "") -> Op
     return None
 
 
-def audit_external(base_url: str, apex_domain: str, timeout: int) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: int = 120) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     checks: List[Dict[str, Any]] = []
     run_meta: Dict[str, Any] = {}
+    t_start = time.monotonic()
+
+    def budget_spent(remaining: int = 0) -> bool:
+        if max_seconds > 0 and (time.monotonic() - t_start) >= max_seconds:
+            elapsed = round(time.monotonic() - t_start, 1)
+            add_check(checks, "audit_budget", "Availability", "P3", "WARN", f"audit stopped after {elapsed} s; {remaining} checks not run", f"Increase --max-seconds (current: {max_seconds})")
+            return True
+        return False
 
     # 1. HTTP -> HTTPS redirect
     http_url = f"http://{urllib.parse.urlparse(base_url).netloc}/"
@@ -320,7 +329,9 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> Tuple[List[
     run_meta["path_hashes"] = {}
 
     parsed_host = urllib.parse.urlparse(base_url).hostname or apex_domain
-    for cid, path, prio, desc in SENSITIVE_PATHS:
+    for idx_p, (cid, path, prio, desc) in enumerate(SENSITIVE_PATHS):
+        if budget_spent(len(SENSITIVE_PATHS) - idx_p):
+            return checks, run_meta
         r = http_request(base_url + path, method="GET", follow_redirects=False, timeout=timeout, max_bytes=65_536)
         st = r["status"]
         ctype = r["headers"].get("content-type", "").split(";")[0].strip()
@@ -685,13 +696,14 @@ def main() -> int:
     parser.add_argument("--json", dest="json_out", help="Write full JSON report to this path")
     parser.add_argument("--md", dest="md_out", help="Write Markdown report to this path")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help=f"HTTP timeout in seconds (default: {DEFAULT_TIMEOUT})")
+    parser.add_argument("--max-seconds", type=int, default=120, help="Total wall-clock budget in seconds (default: 120)")
     args = parser.parse_args()
 
     base_url, apex_domain = normalize_base_url(args.url)
     if args.wp_auth and base_url.startswith("http://"):
         print("refusing to send application passwords over plain HTTP; use https://", file=sys.stderr)
         return 2
-    checks, run_meta = audit_external(base_url, apex_domain, args.timeout)
+    checks, run_meta = audit_external(base_url, apex_domain, args.timeout, max_seconds=args.max_seconds)
     if args.wp_auth:
         checks.extend(audit_wp_auth(base_url, args.timeout))
 
