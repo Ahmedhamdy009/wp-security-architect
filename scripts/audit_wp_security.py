@@ -612,6 +612,9 @@ def main() -> int:
     args = parser.parse_args()
 
     base_url, apex_domain = normalize_base_url(args.url)
+    if args.wp_auth and base_url.startswith("http://"):
+        print("refusing to send application passwords over plain HTTP; use https://", file=sys.stderr)
+        return 2
     checks, run_meta = audit_external(base_url, apex_domain, args.timeout)
     if args.wp_auth:
         checks.extend(audit_wp_auth(base_url, args.timeout))

@@ -94,7 +94,7 @@ Zero external dependencies — uses Python standard library only (`urllib`, `ssl
 # External zero-auth audit + DNS (SPF/DKIM/DMARC/CAA)
 python scripts/audit_wp_security.py https://example.com --md audit-report.md --json audit-report.json
 
-# Authenticated WP REST audit (reads credentials from environment variables, never CLI args)
+# Authenticated WP REST audit (HTTPS only; refuses plain http:// with exit code 2)
 export WP_AUTH_USER="your_admin"
 export WP_AUTH_APP_PASS="xxxx xxxx xxxx xxxx xxxx xxxx"
 python scripts/audit_wp_security.py https://example.com --wp-auth --md audit-report.md --json audit-report.json
