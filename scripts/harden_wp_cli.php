@@ -118,19 +118,21 @@ if ( ! $base_dir || ! is_dir( $base_dir ) ) {
 	$it = new RecursiveIteratorIterator(
 		new RecursiveDirectoryIterator( $base_dir, FilesystemIterator::SKIP_DOTS )
 	);
+	$total_hits = 0;
 	foreach ( $it as $file ) {
-		if ( $file->isFile() && preg_match( '/\.php[0-9]?$/i', $file->getFilename() ) ) {
-			$php_in_uploads[] = $file->getPathname();
-			if ( count( $php_in_uploads ) >= 20 ) {
-				break;
+		if ( $file->isFile() && preg_match( '/\.(php|phtml|phar|php[0-9])$/i', $file->getFilename() ) ) {
+			$total_hits++;
+			if ( count( $php_in_uploads ) < 200 ) {
+				$php_in_uploads[] = basename( $file->getPathname() );
 			}
 		}
 	}
+	$preview = implode( ', ', array_slice( $php_in_uploads, 0, 20 ) );
 	$add(
 		'P1',
-		empty( $php_in_uploads ) ? 'PASS' : 'FAIL',
+		0 === $total_hits ? 'PASS' : 'FAIL',
 		'PHP Files in uploads/',
-		empty( $php_in_uploads ) ? 'None found' : count( $php_in_uploads ) . '+ found (first: ' . basename( $php_in_uploads[0] ) . ')'
+		0 === $total_hits ? 'None found' : $total_hits . ' found (first: ' . $preview . ')'
 	);
 }
 

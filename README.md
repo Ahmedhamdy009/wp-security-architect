@@ -123,6 +123,7 @@ For **Mode A (`SSH + WP-CLI`)** sites — strictly read-only audit reporting `wp
 
 ```bash
 wp --path=/var/www/your-site eval-file scripts/harden_wp_cli.php
+wp --path=/var/www/your-site eval-file scripts/harden_wp_cli.php -- --report=json
 ```
 
 ---
