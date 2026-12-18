@@ -43,7 +43,7 @@ wp-security-architect/
 ├── CHANGELOG.md                              # Version history
 ├── LICENSE                                   # MIT License
 ├── .gitignore
-├── .github/workflows/tests.yml               # CI (Python 3.9 & 3.12 unittest)
+├── .github/workflows/tests.yml               # CI (Python 3.10 & 3.12 unittest)
 ├── references/
 │   ├── hosting-matrix.md                     # Hostinger / cPanel / VPS Nginx / Wasmer Edge guidance
 │   ├── owasp-wp-checklist.md                 # 32-point WordPress + OWASP audit & false-positive guide
