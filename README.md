@@ -27,9 +27,9 @@ Generic WordPress security checklists fail in real production deployments:
 
 | Mode | Access Available | What Runs |
 | :--- | :--- | :--- |
-| **Mode A — Full Server** | `SSH` + `WP-CLI` + filesystem | Checksum integrity, `wp-config.php` hardening, file permissions, backup exposure, uploads PHP execution checks (`scripts/harden_wp_cli.php`). |
-| **Mode B — API / MCP** | `WP REST API` / `MCP` / `Cloudflare API` | Plugin inventory, snippet secret scan, contact form/SMTP/Turnstile audit, header/WAF hardening, cache purge. |
-| **Mode C — External Only** | Public URL only | Zero-auth recon: TLS/HSTS, headers, `xmlrpc.php`, user enumeration, exposed static docs/backups, DNS (`SPF`/`DKIM`/`DMARC`/`CAA`), sitemap/robots. |
+| **Mode A — Full Server** | `SSH` + `WP-CLI` + filesystem | Core/plugin checksums, `wp-config.php` flags & permissions, admin count, risky plugins, PHP files in `uploads/`, backup archive folders, default role, optional LMS/Woo flags (`scripts/harden_wp_cli.php`). Manual step: web-server rules and error logs. |
+| **Mode B — API / MCP** | `WP REST API` / `MCP` / `Cloudflare API` | Plugin inventory, snippet secret scan (`--wp-auth`, HTTPS only). Manual step: contact form/SMTP/Turnstile audit, header/WAF hardening, cache purge. |
+| **Mode C — External Only** | Public URL only | Zero-auth recon: TLS redirect, headers, `X-Powered-By`, body-verified sensitive paths + soft-404 canary, `xmlrpc.php`, user enumeration, REST index + route probes, DNS (`SPF`/`DMARC`/`CAA`/`MX`), sitemap/robots. |
 | **Mode D — Combined** | Any mix of A + B + Cloudflare | Full layered hardening across Edge, Server, DNS, and WordPress with explicit human approval gates. |
 
 ---
@@ -91,7 +91,7 @@ git clone https://github.com/Ahmedhamdy009/wp-security-architect.git ~/.agents/s
 Zero external dependencies — uses Python standard library only (`urllib`, `ssl`, `json`, `re`).
 
 ```bash
-# External zero-auth audit + DNS (SPF/DKIM/DMARC/CAA)
+# External zero-auth audit + DNS (SPF/DMARC/CAA/MX)
 python scripts/audit_wp_security.py https://example.com --md audit-report.md --json audit-report.json
 
 # Authenticated WP REST audit (HTTPS only; refuses plain http:// with exit code 2)

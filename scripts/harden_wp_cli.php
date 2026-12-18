@@ -32,6 +32,19 @@ $add = function ( $priority, $status, $title, $detail ) use ( &$findings ) {
 $wp_version = get_bloginfo( 'version' );
 $add( 'INFO', 'INFO', 'WordPress Version', $wp_version );
 
+if ( class_exists( 'WP_CLI' ) ) {
+	$cs = WP_CLI::runcommand( 'core verify-checksums', array( 'return' => 'all', 'exit_error' => false ) );
+	$pcs = WP_CLI::runcommand( 'plugin verify-checksums --all', array( 'return' => 'all', 'exit_error' => false ) );
+	$cs_ok  = isset( $cs->return_code ) && 0 === (int) $cs->return_code;
+	$pcs_ok = isset( $pcs->return_code ) && 0 === (int) $pcs->return_code;
+	if ( $cs_ok && $pcs_ok ) {
+		$add( 'P1', 'PASS', 'core_checksums', 'WordPress core and plugin checksums verified' );
+	} else {
+		$first_line = trim( strtok( (string) ( $cs_ok ? ( $pcs->stderr ?? $pcs->stdout ?? '' ) : ( $cs->stderr ?? $cs->stdout ?? '' ) ), "\n" ) );
+		$add( 'P1', 'WARN', 'core_checksums', 'Checksum mismatch or unavailable: ' . ( $first_line ? $first_line : 'review manually' ) );
+	}
+}
+
 $disallow_edit = defined( 'DISALLOW_FILE_EDIT' ) && DISALLOW_FILE_EDIT;
 $add( 'P2', $disallow_edit ? 'PASS' : 'WARN', 'DISALLOW_FILE_EDIT', $disallow_edit ? 'Enabled' : 'Disabled in wp-config.php' );
 

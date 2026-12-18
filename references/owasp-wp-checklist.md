@@ -40,7 +40,7 @@ Use this prioritized checklist to audit any WordPress site systematically withou
 - [ ] **Prevent user enumeration** — Check `/wp-json/wp/v2/users` and `/?author=1`. Restrict anonymous enumeration if exposing admin usernames.
 - [ ] **Protect public forms against bots** — Deploy `Cloudflare Turnstile` (Managed or Invisible) on contact, newsletter, comment, and login forms.
 - [ ] **Authenticated outbound email** — Install `FluentSMTP` + verified transactional provider (`Resend`, `Postmark`, `SES`, `Brevo`, `Mailgun`). Confirm `From Email` matches the site domain and arrives in Inbox.
-- [ ] **Upgrade DNS email authentication** — Verify `SPF` and `DKIM`, then upgrade `_dmarc` from `p=none` to `p=quarantine; sp=quarantine`.
+- [ ] **Upgrade DNS email authentication** — Verify `SPF` (and `DKIM` — DKIM needs the provider's selector; not checked by the script: ask the client for it), then upgrade `_dmarc` from `p=none` to `p=quarantine; sp=quarantine`.
 - [ ] **Add DNS `CAA` record** — Restrict certificate issuance to your authorized CA(s) (e.g., `0 issue "letsencrypt.org"`).
 - [ ] **Disable in-admin file editing** — Set `define('DISALLOW_FILE_EDIT', true);` in `wp-config.php`.
 - [ ] **Disable `WP_DEBUG_DISPLAY` in production** — Log errors to a non-public file (`WP_DEBUG_LOG`), never render stack traces to visitors.
