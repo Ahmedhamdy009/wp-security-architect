@@ -163,6 +163,16 @@ def dns_doh_query(name: str, rtype: str, timeout: int = DEFAULT_TIMEOUT) -> List
         return []
 
 
+def dns_parent_candidates(host: str) -> List[str]:
+    clean = host.strip(".").lower()
+    if not clean or clean.replace(".", "").isdigit():
+        return [clean] if clean else []
+    parts = clean.split(".")
+    if len(parts) <= 2:
+        return [clean]
+    return [".".join(parts[i:]) for i in range(len(parts) - 1)]
+
+
 def normalize_base_url(raw_url: str) -> Tuple[str, str]:
     raw_url = raw_url.strip()
     if not raw_url.startswith(("http://", "https://")):
@@ -484,8 +494,9 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> Tuple[List[
         f"HTTP {r_priv['status']}",
     )
 
-    # 7. DNS Security (DoH) — detect wildcard/staging domains to avoid false alarms
+    # 7. DNS Security (DoH) — detect wildcard/staging domains and check parent domains for DMARC/CAA
     is_staging_dns = any(apex_domain.lower().endswith(sfx) for sfx in (".sslip.io", ".nip.io", ".xip.io", ".local", ".test"))
+    candidates = dns_parent_candidates(parsed_host)
     txt_apex = dns_doh_query(apex_domain, "TXT", timeout=timeout)
     spf_records = [r for r in txt_apex if "v=spf1" in r.lower()]
     if spf_records:
@@ -495,24 +506,43 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> Tuple[List[
     else:
         add_check(checks, "dns_spf", "DNS", "P2", "WARN", "SPF record missing", f"No v=spf1 TXT record on {apex_domain}")
 
-    dmarc_records = dns_doh_query(f"_dmarc.{apex_domain}", "TXT", timeout=timeout)
+    dmarc_records: List[str] = []
+    dmarc_trace: List[str] = []
+    if not is_staging_dns:
+        for cand in candidates:
+            qname = f"_dmarc.{cand}"
+            ans = dns_doh_query(qname, "TXT", timeout=timeout)
+            if ans:
+                dmarc_records = ans
+                dmarc_trace.append(f"{qname} {ans[0][:80]}")
+                break
+            dmarc_trace.append(f"{qname} (empty)")
+    dmarc_ev = " -> ".join(dmarc_trace)
     if not dmarc_records:
         if is_staging_dns:
             add_check(checks, "dns_dmarc", "DNS", "P2", "INFO", "DMARC check deferred (staging/wildcard domain)", f"Configure _dmarc once production domain replaces {apex_domain}")
         else:
-            add_check(checks, "dns_dmarc", "DNS", "P2", "FAIL", "DMARC record missing", f"No _dmarc.{apex_domain} TXT record")
+            add_check(checks, "dns_dmarc", "DNS", "P2", "FAIL", "DMARC record missing", f"No _dmarc TXT record on {', '.join(candidates)}", dmarc_ev)
     else:
         dmarc_val = dmarc_records[0]
         if "p=reject" in dmarc_val.lower():
-            add_check(checks, "dns_dmarc", "DNS", "P2", "PASS", "DMARC enforcing reject policy", dmarc_val[:160])
+            add_check(checks, "dns_dmarc", "DNS", "P2", "PASS", "DMARC enforcing reject policy", dmarc_val[:160], dmarc_ev)
         elif "p=quarantine" in dmarc_val.lower():
-            add_check(checks, "dns_dmarc", "DNS", "P2", "PASS", "DMARC enforcing quarantine policy", dmarc_val[:160])
+            add_check(checks, "dns_dmarc", "DNS", "P2", "PASS", "DMARC enforcing quarantine policy", dmarc_val[:160], dmarc_ev)
         else:
-            add_check(checks, "dns_dmarc", "DNS", "P2", "WARN", "DMARC in monitor-only mode (p=none)", "Upgrade to p=quarantine after verifying outbound SMTP/DKIM", dmarc_val[:160])
+            add_check(checks, "dns_dmarc", "DNS", "P2", "WARN", "DMARC in monitor-only mode (p=none)", "Upgrade to p=quarantine after verifying outbound SMTP/DKIM", dmarc_ev)
 
-    caa_records = dns_doh_query(apex_domain, "CAA", timeout=timeout)
+    caa_records: List[str] = []
+    caa_source = ""
+    if not is_staging_dns:
+        for cand in candidates:
+            ans = dns_doh_query(cand, "CAA", timeout=timeout)
+            if ans:
+                caa_records = ans
+                caa_source = cand
+                break
     if caa_records:
-        add_check(checks, "dns_caa", "DNS", "P2", "PASS", "CAA record present", ", ".join(caa_records)[:160])
+        add_check(checks, "dns_caa", "DNS", "P2", "PASS", "CAA record present", ", ".join(caa_records)[:160], caa_source)
     elif is_staging_dns:
         add_check(checks, "dns_caa", "DNS", "P2", "INFO", "CAA check deferred (staging/wildcard domain)", f"Add CAA record once production domain replaces {apex_domain}")
     else:
