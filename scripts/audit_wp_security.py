@@ -479,7 +479,7 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> Tuple[List[
         "SEO",
         "P3",
         "PASS" if r_robots["status"] == 200 else "WARN",
-        "robots.txt accessible",
+        "robots.txt present" if r_robots["status"] == 200 else f"robots.txt missing (HTTP {r_robots['status']})",
         f"HTTP {r_robots['status']}",
     )
 
@@ -490,7 +490,7 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> Tuple[List[
         "Privacy",
         "P3",
         "PASS" if r_priv["status"] == 200 else "WARN",
-        "Privacy Policy page accessible",
+        "Privacy Policy page resolves" if r_priv["status"] == 200 else f"Privacy Policy page missing (HTTP {r_priv['status']})",
         f"HTTP {r_priv['status']}",
     )
 
