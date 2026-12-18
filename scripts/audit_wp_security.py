@@ -15,9 +15,11 @@ Usage:
 import argparse
 import base64
 import datetime
+import hashlib
 import json
 import os
 import re
+import secrets
 import ssl
 import sys
 import urllib.error
@@ -27,6 +29,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 USER_AGENT = "wp-security-architect/1.0 (+read-only security audit)"
 DEFAULT_TIMEOUT = 15
+# Every P1 finding must carry confirmed body evidence; unconfirmed 200 responses become INFO.
+P1_REQUIRES_CONFIRMATION = True
 
 SENSITIVE_PATHS = [
     ("readme_html", "/readme.html", "P2", "WordPress version disclosure file"),
@@ -186,8 +190,51 @@ def mask_value(val: str) -> str:
     return f"{val[:3]}...{val[-2:]} (len={len(val)})"
 
 
-def audit_external(base_url: str, apex_domain: str, timeout: int) -> List[Dict[str, Any]]:
+def normalize_body_hash(body: str, canary_path: str = "") -> str:
+    txt = body
+    if canary_path:
+        txt = txt.replace(canary_path, "<canary>")
+    txt = re.sub(r"\s+", " ", txt).strip().lower()
+    return hashlib.sha256(txt.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
+def path_signature(cid: str, body: str, content_type: str, host: str = "") -> Optional[bool]:
+    ct = (content_type or "").lower()
+    head = body[:256].lower()
+    nbytes = len(body.encode("utf-8", errors="ignore"))
+
+    if cid == "env_file":
+        if "text/html" in ct or "<html" in head or "<!doctype" in head:
+            return False
+        if not (16 <= nbytes <= 65536):
+            return False
+        return bool(re.search(r"(?m)^\s*[A-Z_][A-Z0-9_]*=", body))
+    if cid == "git_config":
+        return "[core]" in body and "repositoryformatversion" in body
+    if cid == "wp_config_bak":
+        if "text/html" in ct:
+            return False
+        return "<?php" in body and ("DB_NAME" in body or "DB_PASSWORD" in body)
+    if cid == "readme_html":
+        return "<title>wordpress" in body.lower()
+    if cid == "license_txt":
+        return "GNU GENERAL PUBLIC LICENSE" in body
+    if cid in ("plugin_elementor_readme", "plugin_wpfm_readme"):
+        return body.lstrip().startswith("=== ") and "Stable tag:" in body
+    if cid.startswith("backup_") and cid.endswith("_dir"):
+        if not body.strip():
+            return False
+        has_archive = bool(re.search(r"\b[\w.\-]+\.(?:zip|tar|tar\.gz|tgz|sql|wpress|gz)\b", body, re.I))
+        has_marker = "wp-content" in body.lower() or (bool(host) and host.lower() in body.lower())
+        return has_archive and has_marker
+    if cid == "xmlrpc_php":
+        return ("XML-RPC server accepts POST requests only" in body) or ("<?xml" in body and "methodResponse" in body)
+    return None
+
+
+def audit_external(base_url: str, apex_domain: str, timeout: int) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     checks: List[Dict[str, Any]] = []
+    run_meta: Dict[str, Any] = {}
 
     # 1. HTTP -> HTTPS redirect
     http_url = f"http://{urllib.parse.urlparse(base_url).netloc}/"
@@ -240,17 +287,57 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> List[Dict[s
         "Found Turnstile widget markup" if has_turnstile else "Not detected on homepage (check contact/login pages manually)",
     )
 
-    # 3. Sensitive paths
+    # 3. Sensitive paths (GET + body signature + soft-404 canary verification)
+    canary_path = f"/__wpsa-canary-{secrets.token_hex(4)}"
+    r_canary = http_request(base_url + canary_path, method="GET", follow_redirects=False, timeout=timeout, max_bytes=65_536)
+    soft_404_host = r_canary["status"] == 200
+    canary_hash = normalize_body_hash(r_canary["body"], canary_path) if soft_404_host else ""
+    run_meta["canary_path"] = canary_path
+    run_meta["soft_404_host"] = soft_404_host
+    run_meta["path_hashes"] = {}
+
+    parsed_host = urllib.parse.urlparse(base_url).hostname or apex_domain
     for cid, path, prio, desc in SENSITIVE_PATHS:
-        r = http_request(base_url + path, method="HEAD", follow_redirects=False, timeout=timeout)
+        r = http_request(base_url + path, method="GET", follow_redirects=False, timeout=timeout, max_bytes=65_536)
         st = r["status"]
+        ctype = r["headers"].get("content-type", "").split(";")[0].strip()
+        body = r["body"]
+        nbytes = len(body.encode("utf-8", errors="ignore"))
+        bhash = normalize_body_hash(body, path) if st == 200 else ""
+        if bhash:
+            run_meta["path_hashes"][path] = bhash
+        ev = f"HTTP {st}, {ctype or 'unknown'}, {nbytes} B, sha256:{bhash}" if bhash else f"HTTP {st}"
+
         if st in (401, 403, 404, 410):
             add_check(checks, f"path_{cid}", "Exposure", prio, "PASS", f"Blocked: {path}", desc, f"HTTP {st}")
+        elif st == 200 and soft_404_host and bhash == canary_hash:
+            add_check(
+                checks,
+                f"path_{cid}",
+                "Exposure",
+                "P3",
+                "INFO",
+                f"200 but identical to the site's 404 page: {path}",
+                "Catch-all 200 response matches canary soft-404 body; unverified",
+                ev,
+            )
         elif st == 200:
-            # XML-RPC may return 405 on GET/HEAD or 200 if active
-            add_check(checks, f"path_{cid}", "Exposure", prio, "FAIL", f"Exposed: {path}", desc, f"HTTP {st}")
+            sig = path_signature(cid, body, ctype, parsed_host)
+            if sig is True:
+                add_check(checks, f"path_{cid}", "Exposure", prio, "FAIL", f"Exposed: {path}", desc, ev)
+            else:
+                add_check(
+                    checks,
+                    f"path_{cid}",
+                    "Exposure",
+                    "P3",
+                    "INFO",
+                    f"200 without expected content: {path}",
+                    f"Unverified ({desc}); confirm manually before reporting",
+                    ev,
+                )
         elif st == 405 and cid == "xmlrpc_php":
-            add_check(checks, f"path_{cid}", "Exposure", prio, "WARN", f"XML-RPC reachable: {path}", "Returned 405 to HEAD; consider blocking POST at edge", f"HTTP {st}")
+            add_check(checks, f"path_{cid}", "Exposure", prio, "PASS", f"Blocked: {path}", "Returned 405 to GET; verify POST is blocked if Jetpack is unused", f"HTTP {st}")
         elif st == 0:
             add_check(checks, f"path_{cid}", "Exposure", prio, "WARN", f"Probe failed: {path}", r["error"] or "Network error")
         else:
@@ -384,7 +471,7 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> List[Dict[s
     else:
         add_check(checks, "dns_mx", "DNS", "P3", "INFO", "No MX records on apex", "Normal if domain does not receive email")
 
-    return checks
+    return checks, run_meta
 
 
 def audit_wp_auth(base_url: str, timeout: int) -> List[Dict[str, Any]]:
@@ -479,6 +566,7 @@ def render_markdown(report: Dict[str, Any]) -> str:
         "",
         f"- **Generated (UTC):** `{report['timestamp']}`",
         f"- **Mode:** `{report['mode']}`",
+        f"- **Canary:** `{report.get('canary_path', '')}` (`soft_404_host={report.get('soft_404_host', False)}`)",
         f"- **Summary:** `PASS={s['PASS']}` | `WARN={s['WARN']}` | `FAIL={s['FAIL']}` | `INFO={s['INFO']}`",
         "",
         "| Priority | Status | Category | Check | Detail | Evidence |",
@@ -502,7 +590,7 @@ def main() -> int:
     args = parser.parse_args()
 
     base_url, apex_domain = normalize_base_url(args.url)
-    checks = audit_external(base_url, apex_domain, args.timeout)
+    checks, run_meta = audit_external(base_url, apex_domain, args.timeout)
     if args.wp_auth:
         checks.extend(audit_wp_auth(base_url, args.timeout))
 
@@ -513,6 +601,9 @@ def main() -> int:
         "apex_domain": apex_domain,
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "mode": "external+wp-auth" if args.wp_auth else "external",
+        "canary_path": run_meta.get("canary_path", ""),
+        "soft_404_host": run_meta.get("soft_404_host", False),
+        "path_hashes": run_meta.get("path_hashes", {}),
         "summary": summarize(checks),
         "checks": checks,
     }
