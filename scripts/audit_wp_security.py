@@ -288,10 +288,13 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> Tuple[List[
     else:
         add_check(checks, "header_x_powered_by", "Headers", "P2", "WARN", "X-Powered-By header exposed", f"Value: {xpb}")
 
+    csp_val = hdrs.get("content-security-policy", "")
     for hname, prio, desc in REQUIRED_HEADERS:
         val = hdrs.get(hname)
         if val:
             add_check(checks, f"header_{hname.replace('-', '_')}", "Headers", prio, "PASS", f"Header present: {hname}", desc, val[:140])
+        elif hname == "x-frame-options" and "frame-ancestors" in csp_val.lower():
+            add_check(checks, "header_x_frame_options", "Headers", prio, "PASS", "Frame protection covered by CSP frame-ancestors", "X-Frame-Options absent but CSP frame-ancestors is set", csp_val[:140])
         else:
             status = "INFO" if prio == "P3" else "WARN"
             add_check(checks, f"header_{hname.replace('-', '_')}", "Headers", prio, status, f"Header missing: {hname}", desc)
@@ -342,6 +345,13 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> Tuple[List[
                 "Catch-all 200 response matches canary soft-404 body; unverified",
                 ev,
             )
+        elif st == 200 and cid == "xmlrpc_php":
+            sig = path_signature(cid, body, ctype, parsed_host)
+            jp_note = "check Jetpack and the WordPress mobile app before blocking"
+            if sig is True:
+                add_check(checks, f"path_{cid}", "Exposure", prio, "INFO", f"XML-RPC endpoint responds: {path}", f"{desc}; {jp_note}", ev)
+            else:
+                add_check(checks, f"path_{cid}", "Exposure", "P3", "INFO", f"200 without expected content: {path}", f"Unverified ({desc}); {jp_note}", ev)
         elif st == 200:
             sig = path_signature(cid, body, ctype, parsed_host)
             if sig is True:
@@ -358,7 +368,7 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> Tuple[List[
                     ev,
                 )
         elif st == 405 and cid == "xmlrpc_php":
-            add_check(checks, f"path_{cid}", "Exposure", prio, "PASS", f"Blocked: {path}", "Returned 405 to GET; verify POST is blocked if Jetpack is unused", f"HTTP {st}")
+            add_check(checks, f"path_{cid}", "Exposure", prio, "PASS", f"Blocked: {path}", "Returned 405 to GET; check Jetpack and the WordPress mobile app before blocking POST", f"HTTP {st}")
         elif st == 0:
             add_check(checks, f"path_{cid}", "Exposure", prio, "WARN", f"Probe failed: {path}", r["error"] or "Network error")
         else:
