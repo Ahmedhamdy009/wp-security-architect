@@ -73,10 +73,9 @@ if ( file_exists( $wp_config_path ) ) {
 	);
 }
 
-// 2. Administrator accounts
-$admins = get_users( array( 'role' => 'administrator', 'fields' => array( 'user_login', 'user_email' ) ) );
-$admin_logins = array_map( function ( $u ) { return $u->user_login; }, $admins );
-$add( 'P2', count( $admins ) <= 2 ? 'PASS' : 'WARN', 'Administrator Count', count( $admins ) . ' (' . implode( ', ', $admin_logins ) . ')' );
+// 2. Administrator accounts (count only — never print usernames or emails)
+$admins = get_users( array( 'role' => 'administrator', 'fields' => array( 'ID' ) ) );
+$add( 'P2', count( $admins ) <= 2 ? 'PASS' : 'WARN', 'Administrator Count', count( $admins ) . ' administrator account(s)' );
 
 // 3. Risky plugins check
 if ( ! function_exists( 'get_plugins' ) ) {
@@ -190,3 +189,21 @@ if ( $want_json ) {
 	}
 	echo "\n";
 }
+
+$has_p1_fail = false;
+$has_fail    = false;
+foreach ( $findings as $f ) {
+	if ( 'FAIL' === $f['status'] ) {
+		$has_fail = true;
+		if ( 'P1' === $f['priority'] ) {
+			$has_p1_fail = true;
+		}
+	}
+}
+if ( $has_p1_fail ) {
+	exit( 2 );
+}
+if ( $has_fail ) {
+	exit( 1 );
+}
+exit( 0 );
