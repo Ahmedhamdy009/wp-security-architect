@@ -40,16 +40,20 @@ Generic WordPress security checklists fail in real production deployments:
 wp-security-architect/
 ├── SKILL.md                                  # Master 7-phase security workflow & rules
 ├── README.md                                 # Documentation & installation (EN + AR)
+├── CHANGELOG.md                              # Version history
 ├── LICENSE                                   # MIT License
 ├── .gitignore
+├── .github/workflows/tests.yml               # CI (Python 3.9 & 3.12 unittest)
 ├── references/
 │   ├── hosting-matrix.md                     # Hostinger / cPanel / VPS Nginx / Wasmer Edge guidance
 │   ├── owasp-wp-checklist.md                 # 32-point WordPress + OWASP audit & false-positive guide
-│   └── cloudflare-rules-library.md           # Copy-paste WAF, Challenge, Header & DNS rules
-└── scripts/
-    ├── audit_wp_security.py                  # Zero-dependency external + optional WP REST + DNS scanner
-    ├── verify_wp_fixes.py                    # Before/After delta verification report generator
-    └── harden_wp_cli.php                     # Read-only + opt-in WP-CLI server auditor
+│   ├── cloudflare-rules-library.md           # Copy-paste WAF, Challenge, Header & DNS rules
+│   └── lms-and-ecommerce-security.md         # Optional LMS / WooCommerce security module
+├── scripts/
+│   ├── audit_wp_security.py                  # Zero-dependency external + optional WP REST + DNS scanner
+│   ├── verify_wp_fixes.py                    # Before/After delta verification report generator
+│   └── harden_wp_cli.php                     # Read-only WP-CLI server auditor
+└── tests/                                    # Stdlib fixture servers & unittest suite
 ```
 
 ---

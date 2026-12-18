@@ -28,7 +28,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
-USER_AGENT = "wp-security-architect/1.0 (+read-only security audit)"
+VERSION = "1.2.0"
+USER_AGENT = f"wp-security-architect/{VERSION} (+read-only security audit)"
 DEFAULT_TIMEOUT = 15
 # Every P1 finding must carry confirmed body evidence; unconfirmed 200 responses become INFO.
 P1_REQUIRES_CONFIRMATION = True
@@ -709,7 +710,7 @@ def main() -> int:
 
     report = {
         "tool": "wp-security-architect",
-        "version": "1.0.0",
+        "version": VERSION,
         "target": base_url,
         "apex_domain": apex_domain,
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),

@@ -1,6 +1,6 @@
 <?php
 /**
- * wp-security-architect: Read-Only WP-CLI Server Auditor
+ * wp-security-architect v1.2.0: Read-Only WP-CLI Server Auditor
  *
  * Run via:
  *   wp eval-file scripts/harden_wp_cli.php

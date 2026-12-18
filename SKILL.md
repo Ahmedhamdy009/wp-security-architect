@@ -1,7 +1,7 @@
 ---
 name: wp-security-architect
 description: "Universal, model-agnostic WordPress security auditing and hardening skill for ANY WordPress website on ANY hosting stack (Shared/Hostinger/cPanel/LiteSpeed, Managed WP, VPS/Nginx/Apache, or Serverless/Wasmer Edge). Adapts automatically across 4 access modes: Mode A (SSH + WP-CLI), Mode B (WP REST API / Elementor MCP / Cloudflare API), Mode C (External Zero-Auth Audit), and Combined Mode. Enforces a strict read-only-first protocol, false-positive filtering, hosting-aware tooling (never recommending heavy DB/CPU plugins on constrained serverless hosts), backup-first approvals, and before/after live verification reports."
-version: "1.1.0"
+version: "1.2.0"
 license: MIT
 compatibility:
   models: ["Gemini", "Claude", "GPT/Codex", "DeepSeek", "Llama", "Any Frontier LLM"]
