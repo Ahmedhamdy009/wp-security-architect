@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 USER_AGENT = f"wp-security-architect/{VERSION} (+read-only security audit)"
 DEFAULT_TIMEOUT = 15
 # Every P1 finding must carry confirmed body evidence; unconfirmed 200 responses become INFO.
@@ -736,6 +736,91 @@ def audit_wp_auth(base_url: str, timeout: int) -> List[Dict[str, Any]]:
     return checks
 
 
+REMEDIATION_MAP = {
+    "tls_redirect": "Force HTTP-to-HTTPS 301 redirect in Cloudflare SSL/TLS or your web server vhost.",
+    "tls_cert_expiry": "Renew the TLS certificate via Let's Encrypt/Certbot or your host SSL panel.",
+    "homepage_status": "Check origin server availability and error logs via SSH or hosting panel.",
+    "header_x_powered_by": "Remove X-Powered-By via Cloudflare Transform Rule or expose_php=Off in php.ini.",
+    "header_strict_transport_security": "Enable HSTS with max-age=31536000 in Cloudflare SSL/TLS or web server headers.",
+    "header_x_content_type_options": "Add X-Content-Type-Options: nosniff in Cloudflare Transform Rule or web server config.",
+    "header_x_frame_options": "Add X-Frame-Options: SAMEORIGIN (or CSP frame-ancestors) in Cloudflare or web server config.",
+    "header_referrer_policy": "Add Referrer-Policy: strict-origin-when-cross-origin in Cloudflare or web server config.",
+    "wp_login_protection": "Protect /wp-login.php with Cloudflare Managed Challenge and enable 2FA for admins.",
+    "user_enum_rest": "Block anonymous /wp-json/wp/v2/users via security plugin or Cloudflare WAF rule.",
+    "privacy_policy": "Publish a /privacy-policy/ page in WordPress Admin -> Pages and link it in the footer.",
+    "robots_txt": "Publish or enable robots.txt via WordPress SEO plugin (Rank Math / Yoast / SEO Framework).",
+    "sitemap_xml": "Enable XML sitemap in your SEO plugin and 301-redirect /sitemap.xml to /sitemap_index.xml.",
+    "dns_spf": "Add a v=spf1 TXT record for your mail sender in your DNS provider.",
+    "dns_dmarc": "Add a _dmarc TXT record (start p=none, upgrade to p=quarantine after SMTP/DKIM pass) in DNS.",
+    "dns_caa": "Add a CAA record (e.g., 0 issue \"letsencrypt.org\") in your DNS provider.",
+    "wp_risky_plugins": "Deactivate and delete file-manager/DB-admin plugins in WordPress Admin -> Plugins.",
+    "wp_snippets_audit": "Move hardcoded secrets out of Code Snippets into env vars and rotate the exposed keys.",
+}
+
+
+def get_remediation(cid: str, title: str = "") -> str:
+    if cid in REMEDIATION_MAP:
+        return REMEDIATION_MAP[cid]
+    if cid.startswith("path_backup_"):
+        return "Deny public HTTP access to backup folders in Nginx/Apache config or Cloudflare WAF."
+    if cid.startswith("path_env_") or cid.startswith("path_git_") or cid.startswith("path_wp_config"):
+        return "Block dotfiles and config backups in Nginx/Apache/Cloudflare WAF and rotate any exposed secrets."
+    if cid.startswith("path_readme") or cid.startswith("path_license") or cid.startswith("path_plugin_"):
+        return "Block static readme/license files in Cloudflare WAF or Nginx/Apache rules."
+    t = title.lower()
+    if "disallow_file_edit" in t:
+        return "Set define('DISALLOW_FILE_EDIT', true); in wp-config.php."
+    if "wp_debug_display" in t:
+        return "Set define('WP_DEBUG_DISPLAY', false); in wp-config.php."
+    if "permissions" in t:
+        return "Restrict wp-config.php permissions to 640 or 600 via SSH (chmod 640 wp-config.php)."
+    if "uploads" in t:
+        return "Inspect and remove PHP/phtml/phar files in wp-content/uploads/ via SSH and deny execution in Nginx/Apache."
+    if "checksums" in t:
+        return "Reinstall affected core/plugin files via wp core download --force after taking a backup."
+    if "administrator count" in t:
+        return "Review and downgrade extra administrator accounts in WordPress Admin -> Users."
+    if "default user role" in t:
+        return "Set default registration role to subscriber in WordPress Admin -> Settings -> General."
+    return "Review this item manually in WordPress Admin, DNS, or server config before changing production."
+
+
+def load_wp_cli_json(path: str) -> List[Dict[str, Any]]:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    findings = data.get("findings", []) if isinstance(data, dict) else []
+    checks: List[Dict[str, Any]] = []
+    for idx, item in enumerate(findings, 1):
+        title = str(item.get("title", f"WP-CLI check {idx}"))
+        cid = "wpcli_" + re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_")
+        add_check(
+            checks,
+            cid,
+            "Server (WP-CLI)",
+            str(item.get("priority", "INFO")),
+            str(item.get("status", "INFO")),
+            title,
+            str(item.get("detail", "")),
+        )
+    return checks
+
+
+def build_action_plan(checks: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    order = {"P1": 0, "P2": 1, "P3": 2, "INFO": 3}
+    items = [c for c in checks if c["status"] in ("FAIL", "WARN")]
+    items.sort(key=lambda c: (order.get(c["priority"], 9), 0 if c["status"] == "FAIL" else 1, c["id"]))
+    return [
+        {
+            "id": c["id"],
+            "priority": c["priority"],
+            "status": c["status"],
+            "title": c["title"],
+            "fix": get_remediation(c["id"], c["title"]),
+        }
+        for c in items
+    ]
+
+
 def summarize(checks: List[Dict[str, Any]]) -> Dict[str, int]:
     counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "INFO": 0}
     for c in checks:
@@ -763,6 +848,19 @@ def render_markdown(report: Dict[str, Any]) -> str:
         ev = c["evidence"].replace("|", "\\|")
         det = c["detail"].replace("|", "\\|")
         lines.append(f"| `{c['priority']}` | **{c['status']}** | {c['category']} | {c['title']} | {det} | `{ev}` |" if ev else f"| `{c['priority']}` | **{c['status']}** | {c['category']} | {c['title']} | {det} | — |")
+    plan = report.get("action_plan") or []
+    heading_map = {
+        "external": "External Action Plan",
+        "internal": "Internal Action Plan",
+        "combined": "Unified Action Plan",
+    }
+    plan_heading = heading_map.get(report.get("mode", "external").split("+")[0], "Action Plan")
+    lines.extend(["", f"## {plan_heading}", ""])
+    if plan:
+        for item in plan:
+            lines.append(f"- **[{item['priority']}] {item['status']}** — {item['title']}: {item['fix']}")
+    else:
+        lines.append("- No `FAIL` or `WARN` items requiring action in this run.")
     lines.append("")
     return "\n".join(lines)
 
@@ -770,7 +868,9 @@ def render_markdown(report: Dict[str, Any]) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Zero-dependency WordPress security auditor.")
     parser.add_argument("url", help="Target WordPress site URL (e.g. https://example.com)")
-    parser.add_argument("--wp-auth", action="store_true", help="Enable authenticated WP REST API checks via WP_AUTH_USER & WP_AUTH_APP_PASS env vars")
+    parser.add_argument("--mode", choices=("external", "internal", "combined"), default="external", help="Audit mode: external (default), internal (WP-CLI JSON only), or combined")
+    parser.add_argument("--wp-cli-json", dest="wp_cli_json", help="Path to local JSON output from harden_wp_cli.php -- --report=json")
+    parser.add_argument("--wp-auth", action="store_true", help="Enable authenticated WP REST API checks via WP_AUTH_USER & WP_AUTH_APP_PASS env vars (HTTPS only)")
     parser.add_argument("--json", dest="json_out", help="Write full JSON report to this path")
     parser.add_argument("--md", dest="md_out", help="Write Markdown report to this path")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help=f"HTTP timeout in seconds (default: {DEFAULT_TIMEOUT})")
@@ -781,23 +881,40 @@ def main() -> int:
     if args.wp_auth and base_url.startswith("http://"):
         print("refusing to send application passwords over plain HTTP; use https://", file=sys.stderr)
         return 2
-    checks, run_meta = audit_external(base_url, apex_domain, args.timeout, max_seconds=args.max_seconds)
+    if args.mode == "internal" and not args.wp_cli_json:
+        print("--mode internal requires --wp-cli-json <path> (no CLI password flags accepted).", file=sys.stderr)
+        return 2
+
+    checks: List[Dict[str, Any]] = []
+    run_meta: Dict[str, Any] = {}
+    if args.mode in ("external", "combined"):
+        ext_checks, run_meta = audit_external(base_url, apex_domain, args.timeout, max_seconds=args.max_seconds)
+        checks.extend(ext_checks)
+    if args.mode in ("internal", "combined") and args.wp_cli_json:
+        try:
+            checks.extend(load_wp_cli_json(args.wp_cli_json))
+        except Exception as exc:
+            print(f"failed to load --wp-cli-json '{args.wp_cli_json}': {exc}", file=sys.stderr)
+            return 2
     if args.wp_auth:
         checks.extend(audit_wp_auth(base_url, args.timeout))
 
+    mode_label = args.mode + ("+wp-auth" if args.wp_auth else "")
+    action_plan = build_action_plan(checks)
     report = {
         "tool": "wp-security-architect",
         "version": VERSION,
         "target": base_url,
         "apex_domain": apex_domain,
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "mode": "external+wp-auth" if args.wp_auth else "external",
+        "mode": mode_label,
         "canary_path": run_meta.get("canary_path", ""),
         "soft_404_host": run_meta.get("soft_404_host", False),
         "path_hashes": run_meta.get("path_hashes", {}),
         "scope_note": SCOPE_NOTE,
         "severity_legend": SEVERITY_LEGEND,
         "summary": summarize(checks),
+        "action_plan": action_plan,
         "checks": checks,
     }
 

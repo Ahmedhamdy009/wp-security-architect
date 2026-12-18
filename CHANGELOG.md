@@ -2,6 +2,21 @@
 
 All notable changes to `wp-security-architect` are documented in this file.
 
+## [1.3.0] - 2026-12-18
+
+### Added
+- Three audit modes: `--mode external` (default), `--mode internal` (`--wp-cli-json <path>` only, zero CLI password flags), and `--mode combined` (merges external + internal).
+- Concise one-line `remediation` and prioritized `Action Plan` section (`External`, `Internal`, or `Unified`) in Markdown and JSON reports.
+- Safe same-host / `www` redirect following (`301`/`302`/`307`/`308`, max 3 hops) for sensitive path, REST, and oEmbed probes.
+- TLS certificate expiry check (`ssl` stdlib), HSTS `max-age` quality check, and lightweight `oEmbed` `author_name` check.
+- Unit tests in `tests/test_v130.py` covering modes, action plan, `308` redirect, `verify_wp_fixes.py` HTTP refusal, and WAF homepage handling.
+
+### Fixed
+- `verify_wp_fixes.py` now refuses `--wp-auth` over plain `http://` with exit code `2`.
+- `harden_wp_cli.php` no longer prints administrator usernames or emails and exits `0`/`1`/`2` based on findings.
+- CI matrix updated to Python `3.10` and `3.12` with `fail-fast: false`.
+- WAF-challenged homepage (`403`/`503` with `cf-ray` / `cf-mitigated`) reports `INFO` instead of false `P1 FAIL`.
+
 ## [1.2.0] - 2026-12-18
 
 ### Added

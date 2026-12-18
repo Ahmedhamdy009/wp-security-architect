@@ -95,8 +95,14 @@ git clone https://github.com/Ahmedhamdy009/wp-security-architect.git ~/.agents/s
 Zero external dependencies — uses Python standard library only (`urllib`, `ssl`, `json`, `re`).
 
 ```bash
-# External zero-auth audit + DNS (SPF/DMARC/CAA/MX)
-python scripts/audit_wp_security.py https://example.com --md audit-report.md --json audit-report.json
+# External zero-auth audit + DNS (SPF/DMARC/CAA/MX) + External Action Plan
+python scripts/audit_wp_security.py https://example.com --mode external --md audit-report.md --json audit-report.json
+
+# Internal server audit ONLY (reads local JSON from harden_wp_cli.php; no CLI passwords)
+python scripts/audit_wp_security.py https://example.com --mode internal --wp-cli-json server-audit.json --md internal-report.md
+
+# Combined audit (external + internal merged into one Unified Action Plan)
+python scripts/audit_wp_security.py https://example.com --mode combined --wp-cli-json server-audit.json --md full-report.md --json full-report.json
 
 # Authenticated WP REST audit (HTTPS only; refuses plain http:// with exit code 2)
 export WP_AUTH_USER="your_admin"
@@ -114,12 +120,15 @@ python scripts/verify_wp_fixes.py https://example.com --before audit-report.json
 
 | Script | Condition | Exit Code |
 | :--- | :--- | :--- |
-| `audit_wp_security.py` | Any `P1 FAIL` or refused to run | `2` |
+| `audit_wp_security.py` | Any `P1 FAIL` or refused to run (`http://` with `--wp-auth`, missing `--wp-cli-json`) | `2` |
 | `audit_wp_security.py` | Any other `FAIL` | `1` |
 | `audit_wp_security.py` | No `FAIL` | `0` |
-| `verify_wp_fixes.py` | Any `P1 REGRESSED` | `2` |
+| `verify_wp_fixes.py` | Any `P1 REGRESSED` or refused to run (`http://` with `--wp-auth`) | `2` |
 | `verify_wp_fixes.py` | Any other `REGRESSED` | `1` |
 | `verify_wp_fixes.py` | No `REGRESSED` | `0` |
+| `harden_wp_cli.php` | Any `P1 FAIL` | `2` |
+| `harden_wp_cli.php` | Any other `FAIL` | `1` |
+| `harden_wp_cli.php` | No `FAIL` | `0` |
 
 ### 3. WP-CLI Server Auditor (`scripts/harden_wp_cli.php`)
 
