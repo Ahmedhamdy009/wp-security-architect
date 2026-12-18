@@ -97,7 +97,7 @@ def main() -> int:
         before_report = json.load(f)
 
     base_url, apex_domain = auditor.normalize_base_url(args.url)
-    after_checks = auditor.audit_external(base_url, apex_domain, args.timeout)
+    after_checks, _ = auditor.audit_external(base_url, apex_domain, args.timeout)
     if args.wp_auth:
         after_checks.extend(auditor.audit_wp_auth(base_url, args.timeout))
 
@@ -116,6 +116,10 @@ def main() -> int:
         if d["change"] in ("IMPROVED", "REGRESSED"):
             print(f"  [{d['change']}] {d['title']}: {d['before']} -> {d['after']}")
 
+    if any(d["change"] == "REGRESSED" and d["priority"] == "P1" for d in deltas):
+        return 2
+    if any(d["change"] == "REGRESSED" for d in deltas):
+        return 1
     return 0
 
 

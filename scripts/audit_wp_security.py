@@ -715,6 +715,10 @@ def main() -> int:
         if c["status"] in ("FAIL", "WARN"):
             print(f"  [{c['priority']}] {c['status']}: {c['title']} — {c['detail']}")
 
+    if any(c["status"] == "FAIL" and c["priority"] == "P1" for c in checks):
+        return 2
+    if any(c["status"] == "FAIL" for c in checks):
+        return 1
     return 0
 
 

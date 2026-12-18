@@ -108,6 +108,15 @@ Re-runs the live checks and compares against your baseline `audit-report.json`:
 python scripts/verify_wp_fixes.py https://example.com --before audit-report.json --md verification-report.md
 ```
 
+| Script | Condition | Exit Code |
+| :--- | :--- | :--- |
+| `audit_wp_security.py` | Any `P1 FAIL` or refused to run | `2` |
+| `audit_wp_security.py` | Any other `FAIL` | `1` |
+| `audit_wp_security.py` | No `FAIL` | `0` |
+| `verify_wp_fixes.py` | Any `P1 REGRESSED` | `2` |
+| `verify_wp_fixes.py` | Any other `REGRESSED` | `1` |
+| `verify_wp_fixes.py` | No `REGRESSED` | `0` |
+
 ### 3. WP-CLI Server Auditor (`scripts/harden_wp_cli.php`)
 
 For **Mode A (`SSH + WP-CLI`)** sites — strictly read-only audit reporting `wp-config.php` flags, active/inactive plugins, admin accounts, uploads PHP check, and backup exposure:
