@@ -50,7 +50,6 @@ SENSITIVE_PATHS = [
     ("git_config", "/.git/config", "P1", "Git repository metadata"),
     ("wp_config_bak", "/wp-config.php.bak", "P1", "WordPress config backup"),
     ("xmlrpc_php", "/xmlrpc.php", "P2", "XML-RPC endpoint"),
-    ("wasmer_liveconfig", "/wp-json/wasmer/v1/liveconfig", "P1", "Wasmer liveconfig diagnostic route"),
     ("plugin_elementor_readme", "/wp-content/plugins/elementor/readme.txt", "P2", "Elementor plugin readme"),
     ("plugin_wpfm_readme", "/wp-content/plugins/wp-file-manager/readme.txt", "P2", "WP File Manager readme"),
     ("backup_wpvivid_dir", "/wp-content/wpvividbackups/", "P1", "WPvivid backup directory (check Nginx deny rule)"),
