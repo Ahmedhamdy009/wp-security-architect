@@ -30,8 +30,12 @@ Security hardening differs fundamentally depending on where WordPress runs. Appl
 - **`.htaccess` starter snippet (Apache / LiteSpeed):**
 
 ```apache
+# Block hidden directories/dotfiles (<FilesMatch> only checks basename, so RedirectMatch handles /.git/config)
+RedirectMatch 404 /\.git
+RedirectMatch 404 /\.env
+
 # Block sensitive root and config files
-<FilesMatch "^(\.env|\.git|wp-config\.php|readme\.html|license\.txt|xmlrpc\.php)$">
+<FilesMatch "^(\.env.*|\.git|wp-config\.php|readme\.html|license\.txt|xmlrpc\.php)$">
     Require all denied
 </FilesMatch>
 
