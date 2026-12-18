@@ -58,6 +58,7 @@ Inspect available tools and credentials before starting and select the highest-c
 
 ### Phase 1: Baseline Reconnaissance (Strictly Read-Only)
 1. Run `python scripts/audit_wp_security.py <url> --json audit-report.json --md audit-report.md` (add `--wp-auth` only when authorized credentials are supplied via environment variables).
+   If `target_cms` reports `target does not look like WordPress; path checks are not meaningful`, stop and inform the user rather than continuing with WordPress-specific advice.
 2. Classify the hosting stack from response headers, plugin inventory, and server behavior (`Hostinger/LiteSpeed`, `cPanel/Apache`, `Nginx/VPS`, `Wasmer Edge/Serverless`, `Cloudflare` proxy).
 3. Consult `references/hosting-matrix.md` to decide which controls belong at the Edge vs Web Server vs WordPress Plugin layer. If the site runs an LMS, membership, or e-commerce stack (`Tutor LMS`, `LearnDash`, `WooCommerce`), also consult the optional module `references/lms-and-ecommerce-security.md`.
 
@@ -81,7 +82,7 @@ Read `references/cloudflare-rules-library.md`:
 4. Ensure TLS 1.2/1.3, HSTS, valid SSL, and `CAA` record matching active CA(s).
 
 ### Phase 5: WordPress Core, Plugins, Auth & Form Hardening
-1. Confirm real backup exists, then update WordPress Core, themes, and all plugins (never leave inactive file managers or unused plugins on disk).
+1. **Update gate (per Core Constitution rules 1–2):** Confirm a real, downloadable off-server backup exists, test on staging where available, obtain explicit user approval, update one plugin at a time, and run a smoke test after each update before updating WordPress Core, themes, or the next plugin (never leave inactive file managers or unused plugins on disk).
 2. Enable `2FA` (`TOTP` + saved backup codes) — choose lightweight `WP 2FA` on constrained serverless hosts or `Wordfence` only when host CPU/DB resources allow it.
 3. Deactivate browser file managers (`WP File Manager`) when not actively in use.
 4. Configure **Cloudflare Turnstile** (or reCAPTCHA) on all contact/login forms.
