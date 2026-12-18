@@ -272,6 +272,42 @@ def audit_external(base_url: str, apex_domain: str, timeout: int) -> List[Dict[s
     else:
         add_check(checks, "user_enum_rest", "Auth", "P2", "INFO", f"REST users returned HTTP {r_users['status']}", "Review manually if needed")
 
+    # 5b. Public REST index exposure check (generic, read-only)
+    r_idx = http_request(base_url + "/wp-json/", method="GET", follow_redirects=False, timeout=timeout, max_bytes=1_000_000)
+    if r_idx["status"] == 200 and r_idx["body"]:
+        try:
+            idx_data = json.loads(r_idx["body"])
+            ns_list = idx_data.get("namespaces") or []
+            sensitive_ns = [
+                n for n in ns_list
+                if any(tok in n.lower() for tok in ("code-snippets", "ai1wm", "mcp", "sync", "wasmer", "wp-2fa", "wp-site-health", "fluent-smtp"))
+            ]
+            if sensitive_ns:
+                add_check(
+                    checks,
+                    "rest_index_exposure",
+                    "Exposure",
+                    "P3",
+                    "INFO",
+                    f"Public /wp-json/ lists {len(ns_list)} namespaces ({len(sensitive_ns)} internal)",
+                    "Consider filtering rest_index for unauthenticated visitors",
+                    ", ".join(sensitive_ns[:8]),
+                )
+            else:
+                add_check(
+                    checks,
+                    "rest_index_exposure",
+                    "Exposure",
+                    "P3",
+                    "PASS",
+                    f"Public /wp-json/ index minimized ({len(ns_list)} namespaces)",
+                    "No internal/admin namespaces advertised to anonymous callers",
+                )
+        except json.JSONDecodeError:
+            add_check(checks, "rest_index_exposure", "Exposure", "P3", "INFO", "Could not parse /wp-json/ index JSON", "Non-JSON response")
+    else:
+        add_check(checks, "rest_index_exposure", "Exposure", "P3", "PASS", "Public /wp-json/ index restricted", f"HTTP {r_idx['status']}")
+
     # 6. Sitemap, robots.txt, privacy policy
     r_sm = http_request(base_url + "/sitemap.xml", method="HEAD", follow_redirects=False, timeout=timeout)
     r_smi = http_request(base_url + "/sitemap_index.xml", method="HEAD", follow_redirects=False, timeout=timeout)
