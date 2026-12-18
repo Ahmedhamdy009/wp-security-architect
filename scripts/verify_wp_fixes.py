@@ -72,7 +72,7 @@ def render_markdown(target: str, before_ts: str, after_ts: str, deltas: List[Dic
         "",
         f"- **Baseline (UTC):** `{before_ts}`",
         f"- **Verified (UTC):** `{after_ts}`",
-        f"- **Delta:** `IMPROVED={counts['IMPROVED']}` | `REGRESSED={counts['REGRESSED']}` | `UNCHANGED={counts['UNCHANGED']}` | `NEW={counts['NEW']}`",
+        f"- **Delta:** `IMPROVED={counts['IMPROVED']}` | `REGRESSED={counts['REGRESSED']}` | `UNCHANGED={counts['UNCHANGED']}` | `NEW={counts['NEW']}` | `REMOVED={counts['REMOVED']}`",
         "",
         "| Priority | Check | Before | After | Delta | Detail |",
         "| :--- | :--- | :--- | :--- | :--- | :--- |",
@@ -111,9 +111,10 @@ def main() -> int:
 
     improved = sum(1 for d in deltas if d["change"] == "IMPROVED")
     regressed = sum(1 for d in deltas if d["change"] == "REGRESSED")
-    print(f"Verification complete for {base_url}: IMPROVED={improved} REGRESSED={regressed} TOTAL={len(deltas)}")
+    removed = sum(1 for d in deltas if d["change"] == "REMOVED")
+    print(f"Verification complete for {base_url}: IMPROVED={improved} REGRESSED={regressed} REMOVED={removed} TOTAL={len(deltas)}")
     for d in deltas:
-        if d["change"] in ("IMPROVED", "REGRESSED"):
+        if d["change"] in ("IMPROVED", "REGRESSED", "REMOVED"):
             print(f"  [{d['change']}] {d['title']}: {d['before']} -> {d['after']}")
 
     if any(d["change"] == "REGRESSED" and d["priority"] == "P1" for d in deltas):

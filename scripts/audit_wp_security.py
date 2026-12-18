@@ -594,9 +594,12 @@ def audit_wp_auth(base_url: str, timeout: int) -> List[Dict[str, Any]]:
                         risky_inactive.append(slug)
             add_check(checks, "wp_plugins_inventory", "WordPress Auth", "INFO", "PASS", f"Audited {len(plugins)} plugins", "Plugin inventory retrieved via REST API")
             if risky_active:
-                add_check(checks, "wp_risky_plugins_active", "WordPress Auth", "P1", "FAIL", "Active file-manager/DB-admin plugin(s)", f"Active: {', '.join(risky_active)}")
+                detail = f"Active: {', '.join(risky_active)}"
+                if risky_inactive:
+                    detail += f"; Inactive: {', '.join(risky_inactive)}"
+                add_check(checks, "wp_risky_plugins", "WordPress Auth", "P1", "FAIL", "Active file-manager/DB-admin plugin(s)", detail)
             elif risky_inactive:
-                add_check(checks, "wp_risky_plugins_inactive", "WordPress Auth", "P2", "WARN", "Inactive risky plugin(s) still on disk", f"Delete when unused: {', '.join(risky_inactive)}")
+                add_check(checks, "wp_risky_plugins", "WordPress Auth", "P2", "WARN", "Inactive risky plugin(s) still on disk", f"Delete when unused: {', '.join(risky_inactive)}")
             else:
                 add_check(checks, "wp_risky_plugins", "WordPress Auth", "P1", "PASS", "No risky file-manager plugins found", "Clean")
         except json.JSONDecodeError:
