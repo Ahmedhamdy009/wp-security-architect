@@ -38,6 +38,16 @@ Copy-paste ready rules for **Cloudflare Free** (Ruleset Engine) and DNS hardenin
 
 > **Why `Managed Challenge` instead of `Block`?** You keep access from any network/IP without locking yourself out on dynamic IPs, while automated credential-stuffing bots are stopped at the edge. Verification header returned to automated clients: `cf-mitigated: challenge` (typically HTTP `403`).
 
+### Note on `Bot Fight Mode` vs. SEO / AI Search (`AEO` / `GEO`)
+
+On **Cloudflare Free**, `Security` -> `Settings` -> `Bot traffic` -> `Bot Fight Mode` is a blunt toggle that cannot be bypassed by custom WAF Skip rules. Leaving it `ON` can challenge automated uptime monitors, link checkers, API clients, and non-browser AI crawlers even when `robots.txt` invites them. If you already enforce:
+- `Managed Challenge` on `/wp-login.php`
+- `Block` on sensitive WP paths
+- `WP 2FA` on administrator accounts
+- `Cloudflare Turnstile` on login and contact forms
+
+…prefer keeping **`Bot Fight Mode` `OFF`** and monitoring legitimate bot access in **`AI Crawl Control` -> `Overview`**.
+
 ---
 
 ## 3. Transform Rule — Strip `X-Powered-By`
