@@ -105,7 +105,7 @@ python scripts/audit_wp_security.py https://example.com --mode internal --wp-cli
 # Combined audit (external + internal merged into one Unified Action Plan)
 python scripts/audit_wp_security.py https://example.com --mode combined --wp-cli-json server-audit.json --md full-report.md --json full-report.json
 
-# Authenticated WP REST audit (HTTPS only; refuses plain http:// with exit code 2)
+# Authenticated WP REST audit (HTTPS only; refuses plain http:// with exit code 3)
 export WP_AUTH_USER="your_admin"
 export WP_AUTH_APP_PASS="xxxx xxxx xxxx xxxx xxxx xxxx"
 python scripts/audit_wp_security.py https://example.com --wp-auth --md audit-report.md --json audit-report.json
@@ -121,15 +121,19 @@ python scripts/verify_wp_fixes.py https://example.com --before audit-report.json
 
 | Script | Condition | Exit Code |
 | :--- | :--- | :--- |
-| `audit_wp_security.py` | Any `P1 FAIL` or refused to run (`http://` with `--wp-auth`, missing `--wp-cli-json`) | `2` |
-| `audit_wp_security.py` | Any other `FAIL` | `1` |
-| `audit_wp_security.py` | No `FAIL` | `0` |
-| `verify_wp_fixes.py` | Any `P1 REGRESSED` or refused to run (`http://` with `--wp-auth`) | `2` |
-| `verify_wp_fixes.py` | Any other `REGRESSED` | `1` |
+| `audit_wp_security.py` | Clean run (no `FAIL`, no `WARN`) | `0` |
+| `audit_wp_security.py` | Warnings only (`WARN` present, no `FAIL`) | `1` |
+| `audit_wp_security.py` | Findings (any `FAIL`) | `2` |
+| `audit_wp_security.py` | Refused / invalid invocation (`http://` with `--wp-auth`, missing or invalid `--wp-cli-json`) | `3` |
+| `audit_wp_security.py` | Unhandled internal error | `4` |
 | `verify_wp_fixes.py` | No `REGRESSED` | `0` |
-| `harden_wp_cli.php` | Any `P1 FAIL` | `2` |
-| `harden_wp_cli.php` | Any other `FAIL` | `1` |
+| `verify_wp_fixes.py` | Non-`P1` `REGRESSED` | `1` |
+| `verify_wp_fixes.py` | Any `P1 REGRESSED` | `2` |
+| `verify_wp_fixes.py` | Refused to run (`http://` with `--wp-auth`) | `3` |
+| `verify_wp_fixes.py` | Unhandled internal error | `4` |
 | `harden_wp_cli.php` | No `FAIL` | `0` |
+| `harden_wp_cli.php` | Any non-`P1` `FAIL` | `1` |
+| `harden_wp_cli.php` | Any `P1 FAIL` | `2` |
 
 ### 3. WP-CLI Server Auditor (`scripts/harden_wp_cli.php`)
 

@@ -178,19 +178,29 @@ def http_get_same_origin(
     timeout: int = DEFAULT_TIMEOUT,
     max_bytes: int = 65_536,
     max_hops: int = 3,
+    headers: Optional[Dict[str, str]] = None,
+    require_https: bool = False,
 ) -> Dict[str, Any]:
-    """Follow 301/302/307/308 redirects strictly within the same host or its www variant."""
+    """Follow 301/302/307/308 redirects strictly within the same host or its www variant.
+
+    When require_https is True (used for authenticated requests), any redirect
+    that downgrades to plain HTTP or leaves the origin host is refused so
+    Authorization headers can never leak across schemes or hosts.
+    """
     orig_host = urllib.parse.urlparse(url).hostname or ""
     cur_url = url
     for _ in range(max_hops + 1):
-        res = http_request(cur_url, method="GET", follow_redirects=False, timeout=timeout, max_bytes=max_bytes)
+        res = http_request(cur_url, method="GET", headers=headers, follow_redirects=False, timeout=timeout, max_bytes=max_bytes)
         if res["status"] not in (301, 302, 307, 308):
             return res
         loc = res["headers"].get("location", "").strip()
         if not loc:
             return res
         next_url = urllib.parse.urljoin(cur_url, loc)
-        next_host = urllib.parse.urlparse(next_url).hostname or ""
+        parsed_next = urllib.parse.urlparse(next_url)
+        next_host = parsed_next.hostname or ""
+        if require_https and parsed_next.scheme.lower() != "https":
+            return res
         if not _same_site_host(orig_host, next_host):
             return res
         cur_url = next_url
@@ -347,6 +357,30 @@ def evaluate_csp(csp_val: str) -> Tuple[str, str, str]:
             "CSP present but effectively empty (upgrade-insecure-requests only)",
             f"Only upgrade-insecure-requests is set; missing directives: {', '.join(missing)}",
         )
+
+    risks: List[str] = []
+    for dname in ("default-src", "script-src"):
+        vals = [v.lower() for v in directives.get(dname, [])]
+        if "'unsafe-inline'" in vals:
+            risks.append(f"{dname} allows 'unsafe-inline'")
+        if "'unsafe-eval'" in vals:
+            risks.append(f"{dname} allows 'unsafe-eval'")
+        if "*" in vals:
+            risks.append(f"{dname} allows wildcard '*'")
+    fa_vals = [v.lower() for v in directives.get("frame-ancestors", [])]
+    if "*" in fa_vals:
+        risks.append("frame-ancestors allows wildcard '*'")
+
+    if risks:
+        detail = f"Weak directives: {'; '.join(risks)}"
+        if missing:
+            detail += f"; missing recommended: {', '.join(missing)}"
+        return (
+            "WARN",
+            "Content-Security-Policy present but overly permissive",
+            detail,
+        )
+
     if missing:
         return (
             "PASS",
@@ -402,8 +436,8 @@ def compute_header_grade(checks: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def classify_namespace(ns: str) -> str:
-    clean = (ns or "").strip().lower().lstrip("/")
+def classify_namespace(ns: Any) -> str:
+    clean = str(ns if ns is not None else "").strip().lower().lstrip("/")
     for p in CORE_REST_PREFIXES:
         if clean == p.rstrip("/") or clean.startswith(p):
             return "core"
@@ -695,20 +729,26 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
 
     r_author = http_request(base_url + "/?author=1", method="GET", follow_redirects=False, timeout=timeout, max_bytes=8192)
     a_loc = r_author["headers"].get("location", "")
-    if r_author["status"] in (301, 302, 307, 308) and "/author/" in a_loc.lower():
+    if r_author["status"] == 0:
+        add_check(checks, "user_enum_author_query", "Auth", "P2", "WARN", "Author query probe failed (/?author=1)", r_author["error"] or "Network error")
+    elif r_author["status"] in (301, 302, 307, 308) and "/author/" in a_loc.lower():
         add_check(checks, "user_enum_author_query", "Auth", "P2", "WARN", "Author query redirect leaks username slug (/?author=1)", f"Redirected to {a_loc}", f"HTTP {r_author['status']} -> {a_loc}")
     else:
         add_check(checks, "user_enum_author_query", "Auth", "P2", "PASS", "No username slug leaked via /?author=1", f"HTTP {r_author['status']}")
 
     r_asitemap = http_request(base_url + "/author-sitemap.xml", method="GET", follow_redirects=False, timeout=timeout, max_bytes=8192)
-    if r_asitemap["status"] == 200 and "<loc>" in r_asitemap["body"].lower() and "/author/" in r_asitemap["body"].lower():
+    if r_asitemap["status"] == 0:
+        add_check(checks, "user_enum_author_sitemap", "Auth", "P2", "WARN", "Author sitemap probe failed (/author-sitemap.xml)", r_asitemap["error"] or "Network error")
+    elif r_asitemap["status"] == 200 and "<loc>" in r_asitemap["body"].lower() and "/author/" in r_asitemap["body"].lower():
         add_check(checks, "user_enum_author_sitemap", "Auth", "P2", "INFO", "Author sitemap lists author URLs (/author-sitemap.xml)", "Confirm author slugs do not match privileged login usernames", f"HTTP {r_asitemap['status']}")
     else:
         add_check(checks, "user_enum_author_sitemap", "Auth", "P2", "PASS", "No author sitemap exposure observed", f"HTTP {r_asitemap['status']}")
 
     oembed_url = f"{base_url}/wp-json/oembed/1.0/embed?" + urllib.parse.urlencode({"url": base_url + "/"})
     r_oembed = http_get_same_origin(oembed_url, timeout=timeout, max_bytes=16_384)
-    if r_oembed["status"] == 200 and '"author_name"' in r_oembed["body"]:
+    if r_oembed["status"] == 0:
+        add_check(checks, "oembed_author_leak", "Auth", "P3", "WARN", "oEmbed probe failed", r_oembed["error"] or "Network error")
+    elif r_oembed["status"] == 200 and '"author_name"' in r_oembed["body"]:
         add_check(checks, "oembed_author_leak", "Auth", "P3", "INFO", "oEmbed endpoint exposes author_name", "Review whether author display name matches an admin login")
     else:
         add_check(checks, "oembed_author_leak", "Auth", "P3", "PASS", "oEmbed does not expose author_name on homepage", f"HTTP {r_oembed['status']}")
@@ -720,11 +760,20 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
     if r_idx["status"] == 200 and r_idx["body"]:
         try:
             idx_data = json.loads(r_idx["body"])
-            ns_list = idx_data.get("namespaces") or []
+            if not isinstance(idx_data, dict):
+                raise ValueError(f"Expected JSON object at /wp-json/, got {type(idx_data).__name__}")
+            raw_ns = idx_data.get("namespaces")
+            if raw_ns is None:
+                ns_list: List[str] = []
+            elif isinstance(raw_ns, list):
+                ns_list = [str(n) for n in raw_ns if isinstance(n, str) and n.strip()]
+            else:
+                raise ValueError(f"Expected namespaces list at /wp-json/, got {type(raw_ns).__name__}")
             core_ns = [n for n in ns_list if classify_namespace(n) == "core"]
             plugin_ns = [n for n in ns_list if classify_namespace(n) != "core"]
+            auth_obj = idx_data.get("authentication")
             app_pw = bool(
-                "application-passwords" in (idx_data.get("authentication") or {})
+                (isinstance(auth_obj, dict) and "application-passwords" in auth_obj)
                 or "authorize-application.php" in r_idx["body"]
             )
             sec_ns = [n for n in ns_list if any(tok in n.lower() for tok in SECURITY_PLUGIN_TOKENS)]
@@ -768,7 +817,11 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
             sample_ns = sorted(str(n).strip("/") for n in ns_list if str(n).strip("/"))[:40]
             reachable = []
             statuses_preview = []
-            for ns in sample_ns:
+            stopped_early = False
+            for idx_ns, ns in enumerate(sample_ns):
+                if budget_spent(len(sample_ns) - idx_ns):
+                    stopped_early = True
+                    break
                 r_ns = http_request(f"{base_url}/wp-json/{ns}/", method="GET", follow_redirects=False, timeout=timeout, max_bytes=4096)
                 if r_ns["status"] not in (0, 404):
                     if r_ns["status"] == 200:
@@ -781,14 +834,16 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
                 "Exposure",
                 "P3",
                 "INFO",
-                f"{len(reachable)} of {len(sample_ns)} indexed namespaces answer 200 at their route",
+                f"{len(reachable)} of {len(sample_ns)} indexed namespaces answer 200 at their route" + (" (stopped early by budget)" if stopped_early else ""),
                 "Index/route discovery only — confirm private data endpoints return 401/403 when signed out",
                 ", ".join(statuses_preview),
             )
             if any("mcp" in n.lower() for n in ns_list):
                 owner_review_notes.append("MCP namespace(s) listed in REST index — verify anonymous callers receive 401/403 on tool endpoints and review token scopes.")
-        except json.JSONDecodeError:
-            add_check(checks, "rest_index_exposure", "Exposure", "P3", "INFO", "Could not parse /wp-json/ index JSON", "Non-JSON or truncated response")
+        except (json.JSONDecodeError, ValueError, TypeError, AttributeError) as exc:
+            add_check(checks, "rest_index_exposure", "Exposure", "P3", "INFO", "Could not parse /wp-json/ index JSON", f"Unexpected or non-JSON response: {exc}")
+    elif r_idx["status"] == 0:
+        add_check(checks, "rest_index_exposure", "Exposure", "P3", "WARN", "REST index probe failed (/wp-json/)", r_idx["error"] or "Network error")
     else:
         add_check(checks, "rest_index_exposure", "Exposure", "P3", "PASS", "Public /wp-json/ index not anonymously readable", f"HTTP {r_idx['status']}")
 
@@ -847,10 +902,13 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
         f"HTTP {r_priv['status']}",
     )
 
-    # 7. DNS Security (DoH) — detect wildcard/staging domains and check parent domains for DMARC/CAA
-    is_staging_dns = any(apex_domain.lower().endswith(sfx) for sfx in (".sslip.io", ".nip.io", ".xip.io", ".local", ".test"))
-    candidates = dns_parent_candidates(parsed_host)
-    txt_apex = dns_doh_query(apex_domain, "TXT", timeout=timeout)
+    # 7. DNS Security (DoH) — detect wildcard/staging domains and literal IPs, check parent domains for DMARC/CAA
+    if budget_spent(4):
+        return checks, run_meta
+    is_ip_target = bool(apex_domain and apex_domain.replace(".", "").isdigit()) or ":" in apex_domain
+    is_staging_dns = is_ip_target or any(apex_domain.lower().endswith(sfx) for sfx in (".sslip.io", ".nip.io", ".xip.io", ".local", ".test"))
+    candidates = [] if is_ip_target else dns_parent_candidates(parsed_host)
+    txt_apex = [] if is_staging_dns else dns_doh_query(apex_domain, "TXT", timeout=timeout)
     spf_records = [r for r in txt_apex if "v=spf1" in r.lower()]
     if spf_records:
         add_check(checks, "dns_spf", "DNS", "P2", "PASS", "SPF record present", spf_records[0][:160])
@@ -901,7 +959,7 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
     else:
         add_check(checks, "dns_caa", "DNS", "P2", "WARN", "CAA record missing", f"Add CAA record (e.g., 0 issue \"letsencrypt.org\") on {apex_domain}")
 
-    mx_records = dns_doh_query(apex_domain, "MX", timeout=timeout)
+    mx_records = [] if is_staging_dns else dns_doh_query(apex_domain, "MX", timeout=timeout)
     if mx_records:
         add_check(checks, "dns_mx", "DNS", "P3", "PASS", "MX records present", ", ".join(mx_records)[:160])
     else:
@@ -930,8 +988,8 @@ def audit_wp_auth(base_url: str, timeout: int) -> List[Dict[str, Any]]:
     token = base64.b64encode(f"{user}:{app_pass}".encode("utf-8")).decode("ascii")
     auth_hdr = {"Authorization": f"Basic {token}"}
 
-    # Plugins audit
-    r_plugins = http_request(base_url + "/wp-json/wp/v2/plugins", headers=auth_hdr, follow_redirects=True, timeout=timeout)
+    # Plugins audit (same-origin HTTPS-only redirects — never leak Authorization header)
+    r_plugins = http_get_same_origin(base_url + "/wp-json/wp/v2/plugins", headers=auth_hdr, require_https=True, timeout=timeout, max_bytes=200_000)
     if r_plugins["status"] == 200:
         try:
             plugins = json.loads(r_plugins["body"])
@@ -950,7 +1008,7 @@ def audit_wp_auth(base_url: str, timeout: int) -> List[Dict[str, Any]]:
                 detail = f"Active: {', '.join(risky_active)}"
                 if risky_inactive:
                     detail += f"; Inactive: {', '.join(risky_inactive)}"
-                add_check(checks, "wp_risky_plugins", "WordPress Auth", "P1", "FAIL", "Active file-manager/DB-admin plugin(s)", detail)
+                add_check(checks, "wp_risky_plugins", "WordPress Auth", "P1", "FAIL", "Active file-manager/DB-admin plugin(s)", detail, detail)
             elif risky_inactive:
                 add_check(checks, "wp_risky_plugins", "WordPress Auth", "P2", "WARN", "Inactive risky plugin(s) still on disk", f"Delete when unused: {', '.join(risky_inactive)}")
             else:
@@ -960,8 +1018,8 @@ def audit_wp_auth(base_url: str, timeout: int) -> List[Dict[str, Any]]:
     else:
         add_check(checks, "wp_plugins_inventory", "WordPress Auth", "INFO", "WARN", f"Plugins endpoint returned HTTP {r_plugins['status']}", "Verify account role/application password")
 
-    # Code Snippets audit (read-only, masks secrets)
-    r_snips = http_request(base_url + "/wp-json/code-snippets/v1/snippets", headers=auth_hdr, follow_redirects=True, timeout=timeout)
+    # Code Snippets audit (read-only, masks secrets, same-origin HTTPS-only redirects)
+    r_snips = http_get_same_origin(base_url + "/wp-json/code-snippets/v1/snippets", headers=auth_hdr, require_https=True, timeout=timeout, max_bytes=200_000)
     if r_snips["status"] == 200:
         try:
             snippets = json.loads(r_snips["body"])
@@ -1000,6 +1058,8 @@ REMEDIATION_MAP = {
     "header_x_content_type_options": "Add X-Content-Type-Options: nosniff in Cloudflare Transform Rule or web server config.",
     "header_x_frame_options": "Add X-Frame-Options: SAMEORIGIN (or CSP frame-ancestors) in Cloudflare or web server config.",
     "header_referrer_policy": "Add Referrer-Policy: strict-origin-when-cross-origin in Cloudflare or web server config.",
+    "header_permissions_policy": "Add Permissions-Policy restricting unused browser APIs (e.g., camera=(), microphone=(), geolocation=()).",
+    "header_content_security_policy": "Deploy a strict Content-Security-Policy (start Report-Only) avoiding wildcard '*' and 'unsafe-inline'/'unsafe-eval' in script-src/default-src.",
     "wp_login_protection": "Protect /wp-login.php with Cloudflare Managed Challenge and enable 2FA for admins.",
     "user_enum_rest": "Block anonymous /wp-json/wp/v2/users via security plugin or Cloudflare WAF rule.",
     "privacy_policy": "Publish a /privacy-policy/ page in WordPress Admin -> Pages and link it in the footer.",
@@ -1224,10 +1284,10 @@ def main() -> int:
     base_url, apex_domain = normalize_base_url(args.url)
     if args.wp_auth and base_url.startswith("http://"):
         print("refusing to send application passwords over plain HTTP; use https://", file=sys.stderr)
-        return 2
+        return 3
     if args.mode == "internal" and not args.wp_cli_json:
         print("--mode internal requires --wp-cli-json <path> (no CLI password flags accepted).", file=sys.stderr)
-        return 2
+        return 3
 
     checks: List[Dict[str, Any]] = []
     run_meta: Dict[str, Any] = {}
@@ -1239,7 +1299,7 @@ def main() -> int:
             checks.extend(load_wp_cli_json(args.wp_cli_json))
         except Exception as exc:
             print(f"failed to load --wp-cli-json '{args.wp_cli_json}': {exc}", file=sys.stderr)
-            return 2
+            return 3
     if args.wp_auth:
         checks.extend(audit_wp_auth(base_url, args.timeout))
 
@@ -1285,12 +1345,18 @@ def main() -> int:
         if c["status"] in ("FAIL", "WARN"):
             print(f"  [{c['priority']}] {c['status']}: {c['title']} — {c['detail']}")
 
-    if any(c["status"] == "FAIL" and c["priority"] == "P1" for c in checks):
-        return 2
     if any(c["status"] == "FAIL" for c in checks):
+        return 2
+    if any(c["status"] == "WARN" for c in checks):
         return 1
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(f"internal error: {exc}", file=sys.stderr)
+        sys.exit(4)

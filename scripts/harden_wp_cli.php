@@ -1,6 +1,6 @@
 <?php
 /**
- * wp-security-architect v1.3.0: Read-Only WP-CLI Server Auditor
+ * wp-security-architect v1.4.0: Read-Only WP-CLI Server Auditor
  *
  * Run via:
  *   wp eval-file scripts/harden_wp_cli.php
@@ -114,38 +114,51 @@ $php_in_uploads = array();
 if ( ! $base_dir || ! is_dir( $base_dir ) ) {
 	$add( 'INFO', 'INFO', 'PHP Files in uploads/', 'uploads directory missing (skipped)' );
 } else {
-	$it = new RecursiveIteratorIterator(
-		new RecursiveDirectoryIterator( $base_dir, FilesystemIterator::SKIP_DOTS )
-	);
 	$total_hits = 0;
-	foreach ( $it as $file ) {
-		if ( $file->isFile() && preg_match( '/\.(php|phtml|phar|php[0-9])$/i', $file->getFilename() ) ) {
-			$total_hits++;
-			if ( count( $php_in_uploads ) < 200 ) {
-				$php_in_uploads[] = basename( $file->getPathname() );
+	try {
+		$it = new RecursiveIteratorIterator(
+			new RecursiveDirectoryIterator( $base_dir, FilesystemIterator::SKIP_DOTS ),
+			RecursiveIteratorIterator::SELF_FIRST,
+			RecursiveIteratorIterator::CATCH_GET_CHILD
+		);
+		foreach ( $it as $file ) {
+			if ( $file->isFile() && preg_match( '/\.(php|phtml|phar|php[0-9])$/i', $file->getFilename() ) ) {
+				$total_hits++;
+				if ( count( $php_in_uploads ) < 200 ) {
+					$php_in_uploads[] = basename( $file->getPathname() );
+				}
 			}
 		}
+		$preview = implode( ', ', array_slice( $php_in_uploads, 0, 20 ) );
+		$add(
+			'P1',
+			0 === $total_hits ? 'PASS' : 'FAIL',
+			'PHP Files in uploads/',
+			0 === $total_hits ? 'None found' : $total_hits . ' found (first: ' . $preview . ')'
+		);
+	} catch ( UnexpectedValueException $e ) {
+		$add( 'P2', 'WARN', 'PHP Files in uploads/', 'Could not fully traverse uploads directory: ' . $e->getMessage() );
 	}
-	$preview = implode( ', ', array_slice( $php_in_uploads, 0, 20 ) );
-	$add(
-		'P1',
-		0 === $total_hits ? 'PASS' : 'FAIL',
-		'PHP Files in uploads/',
-		0 === $total_hits ? 'None found' : $total_hits . ' found (first: ' . $preview . ')'
-	);
 }
 
-// 5. Public backup directories check
+// 5. Public backup directories check (avoid GLOB_BRACE for musl/Alpine portability)
 $backup_dirs = array(
 	WP_CONTENT_DIR . '/ai1wm-backups',
 	WP_CONTENT_DIR . '/updraft',
 	WP_CONTENT_DIR . '/wpvividbackups',
 	WP_CONTENT_DIR . '/backups',
 );
+$backup_exts = array( 'zip', 'wpress', 'sql', 'gz', 'tar' );
 $backup_hits = array();
 foreach ( $backup_dirs as $dir ) {
 	if ( is_dir( $dir ) ) {
-		$files = glob( $dir . '/*.{zip,wpress,sql,gz,tar}', GLOB_BRACE );
+		$files = array();
+		foreach ( $backup_exts as $ext ) {
+			$matched = glob( $dir . '/*.' . $ext );
+			if ( is_array( $matched ) ) {
+				$files = array_merge( $files, $matched );
+			}
+		}
 		if ( ! empty( $files ) ) {
 			$backup_hits[] = basename( $dir ) . ' (' . count( $files ) . ' archive(s))';
 		}

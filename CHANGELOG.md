@@ -17,6 +17,19 @@ All notable changes to `wp-security-architect` are documented in this file.
 - Sensitive paths returning `403`/`401` report `"Not readable from outside (blocked); existence unconfirmed"`; canary/`404` report `"No evidence of exposure"`.
 - Login page and XML-RPC (`GET` only, no `POST`) state observable surface without claiming 2FA/rate-limit verdicts.
 - Privacy page and form anti-spam checks use `"not visible"` wording instead of `"absent"`.
+- Exit codes for `audit_wp_security.py` now cleanly separate CI outcomes: `0` = clean (no `FAIL`/`WARN`), `1` = warnings only (`WARN`, no `FAIL`), `2` = findings (any `FAIL`), `3` = refused / invalid invocation (e.g. `http://` with `--wp-auth`, missing/invalid `--wp-cli-json`), `4` = unhandled internal error. (`verify_wp_fixes.py` also uses `3` for refusal and `4` for internal errors.)
+- Unified version string to `1.4.0` in `SKILL.md` and `scripts/harden_wp_cli.php`.
+
+### Fixed
+- `evaluate_csp` now returns `WARN` (never `PASS`) for `'unsafe-inline'`, `'unsafe-eval'`, or wildcard `*` in `default-src`/`script-src`/`frame-ancestors`.
+- `/wp-json/` index parser validates JSON object and `namespaces` list/element types before inspection so malformed responses never crash before reports are written.
+- Authenticated WP REST calls (`--wp-auth`) now follow redirects strictly over `HTTPS` within the same origin host, preventing `Authorization` header leakage on HTTP downgrade or cross-host redirects.
+- Failed network probes (`status == 0`) on `/?author=1`, `/author-sitemap.xml`, `oEmbed`, and `/wp-json/` now report `WARN` instead of false `PASS`.
+- `--max-seconds` budget is now enforced inside the REST namespace probing loop and before the DNS section.
+- DNS checks skip literal IP targets (no bogus `P2 FAIL "DMARC record missing"` on `127.0.0.1`).
+- Added `REMEDIATION_MAP` entries for `header_permissions_policy` and `header_content_security_policy`, and populated `evidence` on `wp_risky_plugins` `P1 FAIL`.
+- `scripts/harden_wp_cli.php` avoids `GLOB_BRACE` (for musl/Alpine portability) and catches `UnexpectedValueException` when traversing `uploads/`.
+- Aligned `SKILL.md` Phase 3 with v1.4.0 (2FA is routed to `Needs Site-Owner Review`, never asserted externally as `P1`).
 
 ## [1.3.0] - 2026-12-18
 

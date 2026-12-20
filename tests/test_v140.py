@@ -8,6 +8,11 @@ import threading
 import unittest
 
 SCRIPT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scripts", "audit_wp_security.py"))
+SCRIPTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scripts"))
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+import audit_wp_security as auditor  # noqa: E402
 
 
 def _serve_custom(handler_cls):
@@ -154,6 +159,116 @@ class TestV140BriefAcceptance(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_evaluate_csp_unsafe_clean_and_upgrade_only(self):
+        # Unsafe CSP policies must NEVER get PASS
+        for bad_csp in (
+            "default-src * 'unsafe-inline' 'unsafe-eval'",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'",
+            "default-src 'self'; script-src 'self' 'unsafe-eval'",
+            "default-src 'self'; frame-ancestors *",
+        ):
+            status, title, detail = auditor.evaluate_csp(bad_csp)
+            self.assertEqual(status, "WARN", f"Expected WARN for {bad_csp!r}, got {status} ({title})")
+            self.assertTrue("weak" in detail.lower() or "permissive" in title.lower())
+
+        # upgrade-insecure-requests alone stays WARN effectively empty
+        st_empty, t_empty, _ = auditor.evaluate_csp("upgrade-insecure-requests")
+        self.assertEqual(st_empty, "WARN")
+        self.assertIn("effectively empty", t_empty.lower())
+
+        # Clean restrictive CSP stays PASS
+        clean_csp = "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+        st_ok, _, _ = auditor.evaluate_csp(clean_csp)
+        self.assertEqual(st_ok, "PASS")
+
+    def test_malformed_wp_json_index_does_not_crash(self):
+        payloads = [b"[]", b'"ok"', b'{"namespaces": 5}', b'{"namespaces": [{"a": 1}]}']
+        for payload in payloads:
+            class MalformedHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):  # noqa: A002
+                    return
+
+                def do_HEAD(self):
+                    self.send_response(404)
+                    self.end_headers()
+
+                def do_GET(self):
+                    if self.path == "/wp-json/":
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+            srv, url = _serve_custom(MalformedHandler)
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    jp = os.path.join(tmp, "r.json")
+                    mp = os.path.join(tmp, "r.md")
+                    subprocess.run([sys.executable, SCRIPT, url, "--json", jp, "--md", mp, "--timeout", "3"], capture_output=True, text=True)
+                    self.assertTrue(os.path.exists(jp), f"JSON report missing for /wp-json/ body {payload!r}")
+                    self.assertTrue(os.path.exists(mp), f"MD report missing for /wp-json/ body {payload!r}")
+                    with open(jp, "r", encoding="utf-8") as f:
+                        rep = json.load(f)
+                    by_id = {c["id"]: c for c in rep["checks"]}
+                    self.assertIn("rest_index_exposure", by_id)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_auth_redirect_refuses_http_downgrade_and_cross_host(self):
+        leaked = {"auth": None}
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def do_GET(self):
+                leaked["auth"] = self.headers.get("Authorization")
+                self.send_response(200)
+                self.end_headers()
+
+        tgt_srv, tgt_url = _serve_custom(TargetHandler)
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", tgt_url + "/steal")
+                self.end_headers()
+
+        redir_srv, redir_url = _serve_custom(RedirectHandler)
+        try:
+            res = auditor.http_get_same_origin(
+                redir_url + "/wp-json/wp/v2/plugins",
+                headers={"Authorization": "Basic c2VjcmV0"},
+                require_https=True,
+                timeout=3,
+            )
+            self.assertEqual(res["status"], 302)
+            self.assertIsNone(leaked["auth"], "Authorization header leaked across HTTP redirect!")
+        finally:
+            redir_srv.shutdown()
+            redir_srv.server_close()
+            tgt_srv.shutdown()
+            tgt_srv.server_close()
+
+    def test_unreachable_probes_do_not_report_pass(self):
+        # Pick an unused localhost port quickly by binding and closing
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            dead_port = s.getsockname()[1]
+        checks, _ = auditor.audit_external(f"http://127.0.0.1:{dead_port}", "127.0.0.1", timeout=1, max_seconds=15)
+        by_id = {c["id"]: c for c in checks}
+        for cid in ("user_enum_author_query", "user_enum_author_sitemap", "oembed_author_leak", "rest_index_exposure"):
+            self.assertNotEqual(by_id[cid]["status"], "PASS", f"{cid} must not report PASS when request failed")
 
 
 if __name__ == "__main__":

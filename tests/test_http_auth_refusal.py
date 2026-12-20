@@ -12,7 +12,7 @@ class TestHttpAuthRefusal(unittest.TestCase):
             env["WP_AUTH_USER"] = "admin"
             env["WP_AUTH_APP_PASS"] = "abcd efgh ijkl mnop"
             proc, report, _ = run_auditor(url, extra_args=["--wp-auth"], env=env)
-            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(proc.returncode, 3)
             self.assertIsNone(report)
             self.assertEqual(seen_auth, [])
             self.assertIn("plain HTTP", proc.stderr)

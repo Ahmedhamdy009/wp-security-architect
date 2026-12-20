@@ -14,7 +14,7 @@ VERIFY_SCRIPT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "s
 class TestV130(unittest.TestCase):
     def test_internal_mode_requires_wp_cli_json(self):
         proc = subprocess.run([sys.executable, SCRIPT, "https://example.com", "--mode", "internal"], capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.returncode, 3)
         self.assertIn("--wp-cli-json", proc.stderr)
 
     def test_internal_mode_merges_wp_cli_json_and_renders_action_plan(self):
@@ -60,7 +60,7 @@ class TestV130(unittest.TestCase):
                 text=True,
                 env=env,
             )
-            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(proc.returncode, 3)
             self.assertIn("plain HTTP", proc.stderr)
 
     def test_same_origin_308_redirect_detects_real_env_exposure(self):

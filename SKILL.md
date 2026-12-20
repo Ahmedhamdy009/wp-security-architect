@@ -1,7 +1,7 @@
 ---
 name: wp-security-architect
 description: "Universal, model-agnostic WordPress security auditing and hardening skill for ANY WordPress website on ANY hosting stack (Shared/Hostinger/cPanel/LiteSpeed, Managed WP, VPS/Nginx/Apache, or Serverless/Wasmer Edge). Adapts automatically across 4 access modes: Mode A (SSH + WP-CLI), Mode B (WP REST API / Elementor MCP / Cloudflare API), Mode C (External Zero-Auth Audit), and Combined Mode. Enforces a strict read-only-first protocol, false-positive filtering, hosting-aware tooling (never recommending heavy DB/CPU plugins on constrained serverless hosts), backup-first approvals, and before/after live verification reports."
-version: "1.3.0"
+version: "1.4.0"
 license: MIT
 compatibility:
   models: ["Gemini", "Claude", "GPT/Codex", "DeepSeek", "Llama", "Any Frontier LLM"]
@@ -50,6 +50,8 @@ Inspect available tools and credentials before starting and select the highest-c
 - Do not upgrade an `INFO` to a finding.
 - Do not act on an unverified item without manual confirmation.
 - Quote the report's `scope_note` in any client-facing summary.
+- Present findings using the 3-section structure: `Confirmed Findings` (`FAIL`/`WARN`), `Needs Site-Owner Review` (internal checks such as updates, backups, `2FA`, roles, plugin settings, WAF rules, and `P1`-priority `INFO` items like direct `/wp-login.php` or open `XML-RPC`), and `Improvements & Housekeeping` (low-impact fingerprinting, obsolete headers, SEO/privacy hygiene).
+- Always attach the disclaimer label to `header_grade` (`browser header grade only — excludes updates, backups, 2FA`).
 - Treat any `rest_index_exposure` result as evidence about the index listing only (routes may still answer).
 
 ---
@@ -70,7 +72,7 @@ Before escalating any finding (especially when reviewing third-party AI or autom
 
 ### Phase 3: Present Prioritized Plan & Obtain Explicit Approval
 Present one structured table grouping findings into:
-- **P1 (Critical / High)**: Outdated WP core with CVEs, public config leaks (e.g., `/wp-json/wasmer/v1/liveconfig`), missing `2FA` on admin accounts with file/code editors active, hardcoded secrets, exposed backups.
+- **P1 (Critical / High)**: Outdated WP core with CVEs (verified internally), public config leaks (e.g., `/wp-json/wasmer/v1/liveconfig`), hardcoded secrets, exposed backups, or active file-manager/DB-admin plugins. *(Never report `2FA` status as a confirmed `P1` from an external scan — route it to `Needs Site-Owner Review`.)*
 - **P2 (Medium / Operational)**: Outdated plugins, inactive plugins left on disk, contact forms missing CAPTCHA/Turnstile or verified `SMTP`, `DMARC p=none`, missing `Privacy Policy`, broken social/SEO links.
 - **P3 (Hardening / Hygiene)**: `X-Powered-By`, static `readme.html`/`license.txt`, missing `CAA` record, `CSP Report-Only`, non-404 missing asset routes, `/sitemap.xml` redirect to `/sitemap_index.xml`.
 
