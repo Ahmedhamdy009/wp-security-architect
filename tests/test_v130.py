@@ -38,7 +38,7 @@ class TestV130(unittest.TestCase):
             self.assertEqual(proc.returncode, 2)
             with open(out_json, "r", encoding="utf-8") as f:
                 rep = json.load(f)
-            self.assertEqual(rep["version"], "1.3.0")
+            self.assertEqual(rep["version"], "1.4.0")
             self.assertEqual(rep["mode"], "internal")
             self.assertEqual(len(rep["action_plan"]), 1)
             with open(out_md, "r", encoding="utf-8") as f:

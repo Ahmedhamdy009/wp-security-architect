@@ -2,6 +2,22 @@
 
 All notable changes to `wp-security-architect` are documented in this file.
 
+## [1.4.0] - 2026-12-20
+
+### Added
+- Value-based HTTP security header grading (`evaluate_csp`, `compute_header_grade`) explicitly labeled `"browser header grade only — excludes updates, backups, 2FA"`.
+- `/?author=1` redirect leak check and `/author-sitemap.xml` check for user enumeration.
+- REST namespace classification (`core` vs `plugin_or_custom`), `application-passwords` detection, and security-plugin presence routing to `Needs Site-Owner Review`.
+- Structured Markdown report sections: `Confirmed Findings`, `Needs Site-Owner Review`, and `Improvements & Housekeeping`.
+- Acceptance test suite in `tests/test_v140.py` covering every requirement from the 2026-12-20 two-site trial brief.
+
+### Changed
+- `Content-Security-Policy: upgrade-insecure-requests` alone is now `WARN` ("effectively empty"), never `PASS`.
+- `X-XSS-Protection` is reported as obsolete `INFO` only; `X-Powered-By` / `X-Platform` / `readme.html` / `license.txt` are low-severity fingerprinting `INFO` notes under Improvements.
+- Sensitive paths returning `403`/`401` report `"Not readable from outside (blocked); existence unconfirmed"`; canary/`404` report `"No evidence of exposure"`.
+- Login page and XML-RPC (`GET` only, no `POST`) state observable surface without claiming 2FA/rate-limit verdicts.
+- Privacy page and form anti-spam checks use `"not visible"` wording instead of `"absent"`.
+
 ## [1.3.0] - 2026-12-18
 
 ### Added

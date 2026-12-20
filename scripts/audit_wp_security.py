@@ -29,22 +29,38 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 USER_AGENT = f"wp-security-architect/{VERSION} (+read-only security audit)"
 DEFAULT_TIMEOUT = 15
 # Every P1 finding must carry confirmed body evidence; unconfirmed 200 responses become INFO.
 P1_REQUIRES_CONFIRMATION = True
 SCOPE_NOTE = (
-    "External, unauthenticated surface check only. It cannot see authentication logic, "
-    "plugin or theme code, database contents, server configuration, or anything behind a login. "
+    "External, unauthenticated read-only GET check only. It cannot see updates, backups or restore tests, "
+    "2FA enrolment, user roles, plugin settings, WAF rules, database contents, or anything behind a login. "
     "A PASS means the requests below looked fine, not that the site is secure. "
-    "Items marked unverified need manual confirmation before they are reported to anyone."
+    "Everything internal goes to Needs Site-Owner Review."
 )
 SEVERITY_LEGEND = (
     "P1 = confirmed exploit-ready exposure or credential leak; "
     "P2 = hardening gap; "
-    "P3 = hygiene. Every P1 must carry confirmed evidence; anything unconfirmed is INFO."
+    "P3 = hygiene / low-impact fingerprinting. Every P1 must carry confirmed evidence; anything unconfirmed is INFO."
 )
+HEADER_GRADE_LABEL = "browser header grade only — excludes updates, backups, 2FA"
+
+CORE_REST_PREFIXES = (
+    "wp/v2",
+    "oembed/1.0",
+    "wp-block-editor/",
+    "wp-site-health/",
+    "wp-abilities/",
+    "wp-navigation/",
+    "wp-font-families/",
+)
+
+SECURITY_PLUGIN_TOKENS = ("wordfence", "ithemes", "solid-security", "sucuri", "all-in-one-wp-security", "wp-2fa")
+HIGH_VALUE_REST_TOKENS = ("mcp", "oauth", "sync", "code-snippets", "ai1wm", "wpforms", "fluent-smtp", "wordfence", "wp-rocket")
+VERSION_DISCLOSURE_HEADERS = ("x-powered-by", "x-platform", "x-php-version", "x-php-framework")
+LOW_FINGERPRINT_PATH_IDS = ("readme_html", "license_txt", "plugin_elementor_readme", "plugin_wpfm_readme")
 
 SENSITIVE_PATHS = [
     ("readme_html", "/readme.html", "P2", "WordPress version disclosure file"),
@@ -305,6 +321,95 @@ def path_signature(cid: str, body: str, content_type: str, host: str = "") -> Op
     return None
 
 
+def parse_csp_directives(value: str) -> Dict[str, List[str]]:
+    directives: Dict[str, List[str]] = {}
+    for raw_part in (value or "").split(";"):
+        part = raw_part.strip()
+        if not part:
+            continue
+        tokens = part.split()
+        name = tokens[0].lower()
+        directives[name] = tokens[1:]
+    return directives
+
+
+def evaluate_csp(csp_val: str) -> Tuple[str, str, str]:
+    """Return (status, title, detail) judging CSP by directive value, not presence."""
+    if not csp_val or not csp_val.strip():
+        return ("INFO", "Header missing: content-security-policy", "No browser rule limiting script or content sources (Content-Security-Policy)")
+    directives = parse_csp_directives(csp_val)
+    recommended = ("default-src", "script-src", "object-src", "base-uri", "frame-ancestors")
+    missing = [d for d in recommended if d not in directives]
+    non_upgrade = [d for d in directives if d != "upgrade-insecure-requests"]
+    if not non_upgrade:
+        return (
+            "WARN",
+            "CSP present but effectively empty (upgrade-insecure-requests only)",
+            f"Only upgrade-insecure-requests is set; missing directives: {', '.join(missing)}",
+        )
+    if missing:
+        return (
+            "PASS",
+            "Content-Security-Policy present with source restrictions",
+            f"Directives set: {', '.join(sorted(directives.keys()))}; missing recommended: {', '.join(missing)}",
+        )
+    return (
+        "PASS",
+        "Content-Security-Policy present with core directives",
+        f"Directives set: {', '.join(sorted(directives.keys()))}",
+    )
+
+
+def compute_header_grade(checks: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Compute a browser-header-only grade — explicitly excludes updates, backups, 2FA."""
+    scoring_ids = (
+        "header_strict_transport_security",
+        "header_x_content_type_options",
+        "header_x_frame_options",
+        "header_referrer_policy",
+        "header_permissions_policy",
+        "header_content_security_policy",
+    )
+    by_id = {c["id"]: c for c in checks}
+    points = 0
+    max_points = 0
+    for cid in scoring_ids:
+        max_points += 2
+        c = by_id.get(cid)
+        if not c:
+            continue
+        if c["status"] == "PASS":
+            points += 2
+        elif c["status"] == "WARN" and cid == "header_content_security_policy":
+            points += 0
+    pct = round((points / max_points) * 100) if max_points else 0
+    if points >= 11:
+        grade = "A"
+    elif points >= 9:
+        grade = "B"
+    elif points >= 6:
+        grade = "C"
+    elif points >= 3:
+        grade = "D"
+    else:
+        grade = "F"
+    return {
+        "grade": grade,
+        "points": points,
+        "max_points": max_points,
+        "label": HEADER_GRADE_LABEL,
+        "percent_headers_only": pct,
+    }
+
+
+def classify_namespace(ns: str) -> str:
+    clean = (ns or "").strip().lower().lstrip("/")
+    for p in CORE_REST_PREFIXES:
+        if clean == p.rstrip("/") or clean.startswith(p):
+            return "core"
+    return "plugin_or_custom"
+
+
 def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: int = 120) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     checks: List[Dict[str, Any]] = []
     run_meta: Dict[str, Any] = {}
@@ -354,41 +459,94 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
             else:
                 add_check(checks, "tls_cert_expiry", "TLS", "P2", "PASS", f"TLS certificate valid ({dleft} days left)", f"Expires {tls_info['expires_utc']}")
 
-    xpb = hdrs.get("x-powered-by")
-    if not xpb:
-        add_check(checks, "header_x_powered_by", "Headers", "P2", "PASS", "X-Powered-By header stripped", "Header absent")
+    # Low-impact version/platform disclosure headers (fingerprinting improvements, never headline risk)
+    disclosed_hdrs = [f"{hn}: {hdrs[hn]}" for hn in VERSION_DISCLOSURE_HEADERS if hdrs.get(hn)]
+    if not disclosed_hdrs:
+        add_check(checks, "header_x_powered_by", "Headers", "P3", "PASS", "No PHP or platform version headers exposed", "X-Powered-By / X-Platform absent")
     else:
-        add_check(checks, "header_x_powered_by", "Headers", "P2", "WARN", "X-Powered-By header exposed", f"Value: {xpb}")
+        add_check(
+            checks,
+            "header_x_powered_by",
+            "Headers",
+            "P3",
+            "INFO",
+            "Low-impact server fingerprinting header visible",
+            "Hides software version hints if stripped at the edge",
+            "; ".join(disclosed_hdrs)[:180],
+        )
 
+    # Obsolete X-XSS-Protection header: informational only, never counted as protection
+    xxss = hdrs.get("x-xss-protection")
+    if xxss:
+        add_check(
+            checks,
+            "header_x_xss_protection",
+            "Headers",
+            "P3",
+            "INFO",
+            "X-XSS-Protection is obsolete (informational only)",
+            "Modern browsers ignore this header; it is never counted as active protection",
+            xxss[:80],
+        )
+
+    is_https = base_url.startswith("https://")
     csp_val = hdrs.get("content-security-policy", "")
     for hname, prio, desc in REQUIRED_HEADERS:
         val = hdrs.get(hname)
-        if val and hname == "strict-transport-security":
+        if hname == "content-security-policy":
+            cst, ctitle, cdet = evaluate_csp(csp_val)
+            add_check(checks, "header_content_security_policy", "Headers", prio, cst, ctitle, cdet, csp_val[:180])
+        elif val and hname == "strict-transport-security":
             m_age = re.search(r"max-age\s*=\s*(\d+)", val, re.I)
             age_val = int(m_age.group(1)) if m_age else 0
-            if age_val >= 15_768_000:
-                add_check(checks, "header_strict_transport_security", "Headers", prio, "PASS", f"Header present: {hname}", desc, val[:140])
+            directives_note = []
+            if "includesubdomains" in val.lower():
+                directives_note.append("includeSubDomains directive present")
+            if "preload" in val.lower():
+                directives_note.append("preload directive present (actual browser preload-list inclusion not verified)")
+            extra_note = f"; {'; '.join(directives_note)}" if directives_note else ""
+            if is_https and age_val >= 15_552_000:
+                add_check(checks, "header_strict_transport_security", "Headers", prio, "PASS", f"HSTS strong (max-age={age_val}s)", f"{desc}{extra_note}", val[:160])
+            elif not is_https:
+                add_check(checks, "header_strict_transport_security", "Headers", prio, "WARN", "HSTS ignored over plain HTTP", f"Requires HTTPS; observed max-age={age_val}s{extra_note}", val[:160])
             else:
-                add_check(checks, "header_strict_transport_security", "Headers", prio, "WARN", f"Weak HSTS max-age ({age_val}s)", "Recommend max-age=31536000 (1 year)", val[:140])
+                add_check(checks, "header_strict_transport_security", "Headers", prio, "WARN", f"Weak HSTS max-age ({age_val}s)", f"Recommend max-age >= 15552000 (180 days; 31536000 preferred){extra_note}", val[:160])
+        elif val and hname == "x-content-type-options":
+            if val.strip().lower() == "nosniff":
+                add_check(checks, "header_x_content_type_options", "Headers", prio, "PASS", "X-Content-Type-Options: nosniff", desc, val[:80])
+            else:
+                add_check(checks, "header_x_content_type_options", "Headers", prio, "WARN", f"Unexpected X-Content-Type-Options value ({val.strip()})", "Expected exact value: nosniff", val[:80])
+        elif val and hname == "x-frame-options":
+            vlow = val.strip().lower()
+            if vlow in ("deny", "sameorigin"):
+                add_check(checks, "header_x_frame_options", "Headers", prio, "PASS", f"X-Frame-Options: {val.strip()}", desc, val[:80])
+            else:
+                add_check(checks, "header_x_frame_options", "Headers", prio, "WARN", f"Non-standard X-Frame-Options value ({val.strip()})", "Expected DENY or SAMEORIGIN (or CSP frame-ancestors)", val[:80])
         elif val:
-            add_check(checks, f"header_{hname.replace('-', '_')}", "Headers", prio, "PASS", f"Header present: {hname}", desc, val[:140])
+            add_check(checks, f"header_{hname.replace('-', '_')}", "Headers", prio, "PASS", f"{hname}: {val.strip()[:60]}", desc, val[:160])
         elif hname == "x-frame-options" and "frame-ancestors" in csp_val.lower():
-            add_check(checks, "header_x_frame_options", "Headers", prio, "PASS", "Frame protection covered by CSP frame-ancestors", "X-Frame-Options absent but CSP frame-ancestors is set", csp_val[:140])
+            add_check(checks, "header_x_frame_options", "Headers", prio, "PASS", "Frame protection covered by CSP frame-ancestors", "X-Frame-Options absent but CSP frame-ancestors is set", csp_val[:160])
         else:
             status = "INFO" if prio == "P3" else "WARN"
             add_check(checks, f"header_{hname.replace('-', '_')}", "Headers", prio, status, f"Header missing: {hname}", desc)
 
-    # Turnstile indicator on homepage
+    # Turnstile / anti-spam indicator on homepage (never claim absent if hidden)
     has_turnstile = "cf-turnstile" in home["body"] or "challenges.cloudflare.com/turnstile" in home["body"]
-    add_check(
-        checks,
-        "turnstile_detected",
-        "Forms",
-        "P2",
-        "PASS" if has_turnstile else "INFO",
-        "Cloudflare Turnstile detected on homepage",
-        "Found Turnstile widget markup" if has_turnstile else "Not detected on homepage (check contact/login pages manually)",
-    )
+    has_recaptcha = "recaptcha" in home["body"].lower() or "hcaptcha" in home["body"].lower()
+    if has_turnstile:
+        add_check(checks, "turnstile_detected", "Forms", "P2", "PASS", "Visible anti-spam challenge detected (Cloudflare Turnstile)", "Widget markup found on homepage; server-side token validation needs owner review")
+    elif has_recaptcha:
+        add_check(checks, "turnstile_detected", "Forms", "P2", "PASS", "Visible anti-spam challenge detected on homepage", "Captcha markup found; server-side validation needs owner review")
+    else:
+        add_check(
+            checks,
+            "turnstile_detected",
+            "Forms",
+            "P2",
+            "INFO",
+            "No visible anti-spam challenge on homepage",
+            "Hidden protection cannot be confirmed or ruled out without submitting, which external mode never does",
+        )
 
     # 3. Sensitive paths (GET + same-origin redirect follow + body signature + soft-404 canary verification)
     canary_path = f"/__wpsa-canary-{secrets.token_hex(4)}"
@@ -413,8 +571,28 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
             run_meta["path_hashes"][path] = bhash
         ev = f"HTTP {st}, {ctype or 'unknown'}, {nbytes} B, sha256:{bhash}" if bhash else f"HTTP {st}"
 
-        if st in (401, 403, 404, 410):
-            add_check(checks, f"path_{cid}", "Exposure", prio, "PASS", f"Blocked: {path}", desc, f"HTTP {st}")
+        if st in (401, 403):
+            add_check(
+                checks,
+                f"path_{cid}",
+                "Exposure",
+                prio,
+                "PASS",
+                f"Not readable from outside (blocked): {path}",
+                f"Blocked externally ({desc}); existence unconfirmed",
+                f"HTTP {st}",
+            )
+        elif st in (404, 410):
+            add_check(
+                checks,
+                f"path_{cid}",
+                "Exposure",
+                prio,
+                "PASS",
+                f"No evidence of exposure: {path}",
+                f"Returned HTTP {st} ({desc}); file not readable from outside",
+                f"HTTP {st}",
+            )
         elif st == 200 and soft_404_host and bhash == canary_hash:
             add_check(
                 checks,
@@ -422,17 +600,40 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
                 "Exposure",
                 "P3",
                 "INFO",
-                f"200 but identical to the site's 404 page: {path}",
+                f"No evidence of exposure (matches canary 404): {path}",
                 "Catch-all 200 response matches canary soft-404 body; unverified",
                 ev,
             )
         elif st == 200 and cid == "xmlrpc_php":
             sig = path_signature(cid, body, ctype, parsed_host)
-            jp_note = "check Jetpack and the WordPress mobile app before blocking"
             if sig is True:
-                add_check(checks, f"path_{cid}", "Exposure", prio, "INFO", f"XML-RPC endpoint responds: {path}", f"{desc}; {jp_note}", ev)
+                add_check(
+                    checks,
+                    f"path_{cid}",
+                    "Exposure",
+                    prio,
+                    "INFO",
+                    "An old service door is open (XML-RPC)",
+                    "XML-RPC GET response indicates endpoint is enabled; extra attack surface if unused — owner to confirm need (no POST sent)",
+                    ev,
+                )
             else:
-                add_check(checks, f"path_{cid}", "Exposure", "P3", "INFO", f"200 without expected content: {path}", f"Unverified ({desc}); {jp_note}", ev)
+                add_check(checks, f"path_{cid}", "Exposure", "P3", "INFO", f"200 without expected content: {path}", f"Unverified ({desc}); no POST sent", ev)
+        elif st == 200 and cid in LOW_FINGERPRINT_PATH_IDS:
+            sig = path_signature(cid, body, ctype, parsed_host)
+            if sig is True:
+                add_check(
+                    checks,
+                    f"path_{cid}",
+                    "Exposure",
+                    "P3",
+                    "INFO",
+                    f"Low fingerprinting note: {path} readable",
+                    f"Reveals standard WordPress/plugin metadata ({desc}); optional cleanup, not a headline risk",
+                    ev,
+                )
+            else:
+                add_check(checks, f"path_{cid}", "Exposure", "P3", "INFO", f"No evidence of exposure: {path}", "200 response did not match file signature", ev)
         elif st == 200:
             sig = path_signature(cid, body, ctype, parsed_host)
             if sig is True:
@@ -449,30 +650,61 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
                     ev,
                 )
         elif st == 405 and cid == "xmlrpc_php":
-            add_check(checks, f"path_{cid}", "Exposure", prio, "PASS", f"Blocked: {path}", "Returned 405 to GET; check Jetpack and the WordPress mobile app before blocking POST", f"HTTP {st}")
+            add_check(checks, f"path_{cid}", "Exposure", prio, "PASS", f"Not readable from outside (blocked): {path}", "Returned 405 to GET (no POST sent); check Jetpack/mobile app before blocking POST", f"HTTP {st}")
         elif st == 0:
             add_check(checks, f"path_{cid}", "Exposure", prio, "WARN", f"Probe failed: {path}", r["error"] or "Network error")
         else:
             add_check(checks, f"path_{cid}", "Exposure", prio, "INFO", f"Non-standard response: {path}", desc, f"HTTP {st}")
 
-    # 4. Login page protection
+    # 4. Login page surface (state surface, never verdict on 2FA or rate limiting)
     r_login = http_request(base_url + "/wp-login.php", method="GET", follow_redirects=False, timeout=timeout)
     cf_mit = r_login["headers"].get("cf-mitigated", "")
     if cf_mit.lower() == "challenge" or (r_login["status"] in (403, 503) and "cf-ray" in r_login["headers"]):
-        add_check(checks, "wp_login_protection", "Auth", "P1", "PASS", "/wp-login.php protected by edge challenge", f"HTTP {r_login['status']}, cf-mitigated: {cf_mit or 'edge-block'}")
+        add_check(
+            checks,
+            "wp_login_protection",
+            "Auth",
+            "P1",
+            "PASS",
+            "/wp-login.php has challenge/WAF in front",
+            "Edge challenge observed; 2FA and rate limiting cannot be verified externally (owner review)",
+            f"HTTP {r_login['status']}, cf-mitigated: {cf_mit or 'edge-block'}",
+        )
     elif r_login["status"] == 200:
-        add_check(checks, "wp_login_protection", "Auth", "P1", "WARN", "/wp-login.php directly reachable", "Add Cloudflare Managed Challenge or host rate limit", f"HTTP {r_login['status']}")
+        add_check(
+            checks,
+            "wp_login_protection",
+            "Auth",
+            "P1",
+            "INFO",
+            "/wp-login.php opens as a direct form, no visible challenge",
+            "Normal WordPress login surface; 2FA and rate limiting cannot be confirmed or ruled out from outside (owner review)",
+            f"HTTP {r_login['status']}",
+        )
     else:
-        add_check(checks, "wp_login_protection", "Auth", "P1", "INFO", f"/wp-login.php returned HTTP {r_login['status']}", "Verify login path/challenge behavior")
+        add_check(checks, "wp_login_protection", "Auth", "P1", "INFO", f"/wp-login.php returned HTTP {r_login['status']}", "Verify login path/challenge behavior manually (owner review)")
 
-    # 5. User enumeration + oEmbed author-leak probe
+    # 5. User enumeration (?users, ?author=1, author-sitemap.xml) + oEmbed author-leak probe
     r_users = http_get_same_origin(base_url + "/wp-json/wp/v2/users", timeout=timeout)
     if r_users["status"] in (401, 403, 404):
         add_check(checks, "user_enum_rest", "Auth", "P2", "PASS", "REST user enumeration blocked", f"HTTP {r_users['status']}")
     elif r_users["status"] == 200 and '"slug"' in r_users["body"]:
-        add_check(checks, "user_enum_rest", "Auth", "P2", "WARN", "REST user enumeration exposes usernames", "HTTP 200 on /wp-json/wp/v2/users (consider restricting for anonymous visitors)")
+        add_check(checks, "user_enum_rest", "Auth", "P2", "WARN", "REST user enumeration exposes usernames", "HTTP 200 on /wp-json/wp/v2/users returned user slugs")
     else:
         add_check(checks, "user_enum_rest", "Auth", "P2", "INFO", f"REST users returned HTTP {r_users['status']}", "Review manually if needed")
+
+    r_author = http_request(base_url + "/?author=1", method="GET", follow_redirects=False, timeout=timeout, max_bytes=8192)
+    a_loc = r_author["headers"].get("location", "")
+    if r_author["status"] in (301, 302, 307, 308) and "/author/" in a_loc.lower():
+        add_check(checks, "user_enum_author_query", "Auth", "P2", "WARN", "Author query redirect leaks username slug (/?author=1)", f"Redirected to {a_loc}", f"HTTP {r_author['status']} -> {a_loc}")
+    else:
+        add_check(checks, "user_enum_author_query", "Auth", "P2", "PASS", "No username slug leaked via /?author=1", f"HTTP {r_author['status']}")
+
+    r_asitemap = http_request(base_url + "/author-sitemap.xml", method="GET", follow_redirects=False, timeout=timeout, max_bytes=8192)
+    if r_asitemap["status"] == 200 and "<loc>" in r_asitemap["body"].lower() and "/author/" in r_asitemap["body"].lower():
+        add_check(checks, "user_enum_author_sitemap", "Auth", "P2", "INFO", "Author sitemap lists author URLs (/author-sitemap.xml)", "Confirm author slugs do not match privileged login usernames", f"HTTP {r_asitemap['status']}")
+    else:
+        add_check(checks, "user_enum_author_sitemap", "Auth", "P2", "PASS", "No author sitemap exposure observed", f"HTTP {r_asitemap['status']}")
 
     oembed_url = f"{base_url}/wp-json/oembed/1.0/embed?" + urllib.parse.urlencode({"url": base_url + "/"})
     r_oembed = http_get_same_origin(oembed_url, timeout=timeout, max_bytes=16_384)
@@ -481,17 +713,35 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
     else:
         add_check(checks, "oembed_author_leak", "Auth", "P3", "PASS", "oEmbed does not expose author_name on homepage", f"HTTP {r_oembed['status']}")
 
-    # 5b. Public REST index exposure check (generic, read-only)
+    # 5b. Public REST index inventory (classification + anonymous refusal check)
+    owner_review_notes: List[str] = []
+    rest_inventory: Dict[str, Any] = {"core_namespaces": [], "plugin_or_custom_namespaces": [], "application_passwords_advertised": False, "security_plugins_seen": []}
     r_idx = http_get_same_origin(base_url + "/wp-json/", timeout=timeout, max_bytes=6_000_000)
     if r_idx["status"] == 200 and r_idx["body"]:
         try:
             idx_data = json.loads(r_idx["body"])
             ns_list = idx_data.get("namespaces") or []
+            core_ns = [n for n in ns_list if classify_namespace(n) == "core"]
+            plugin_ns = [n for n in ns_list if classify_namespace(n) != "core"]
+            app_pw = bool(
+                "application-passwords" in (idx_data.get("authentication") or {})
+                or "authorize-application.php" in r_idx["body"]
+            )
+            sec_ns = [n for n in ns_list if any(tok in n.lower() for tok in SECURITY_PLUGIN_TOKENS)]
+            rest_inventory = {
+                "total": len(ns_list),
+                "core_namespaces": core_ns,
+                "plugin_or_custom_namespaces": plugin_ns,
+                "application_passwords_advertised": app_pw,
+                "security_plugins_seen": sec_ns,
+            }
+            if app_pw:
+                owner_review_notes.append("Application Passwords auth is advertised in /wp-json/; review and revoke any unused application passwords in Users -> Profile.")
+            if sec_ns:
+                owner_review_notes.append(f"Security plugin namespace(s) detected ({', '.join(sec_ns)}) — presence only; verify rules and settings inside WP Admin.")
+
             payload_kb = round(len(r_idx["body"].encode("utf-8", errors="ignore")) / 1024, 1)
-            sensitive_ns = [
-                n for n in ns_list
-                if any(tok in n.lower() for tok in ("code-snippets", "ai1wm", "mcp", "sync", "wasmer", "wp-2fa", "wp-site-health", "fluent-smtp", "wordfence", "wp-super-cache"))
-            ]
+            sensitive_ns = [n for n in ns_list if any(tok in n.lower() for tok in HIGH_VALUE_REST_TOKENS)]
             if sensitive_ns:
                 add_check(
                     checks,
@@ -499,9 +749,9 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
                     "Exposure",
                     "P3",
                     "INFO",
-                    f"Public /wp-json/ lists {len(ns_list)} namespaces ({len(sensitive_ns)} internal, {payload_kb} KB)",
-                    "Consider filtering rest_index for unauthenticated visitors (this hides names only; restrict routes directly)",
-                    ", ".join(sensitive_ns[:8]),
+                    f"REST inventory: {len(ns_list)} namespaces ({len(core_ns)} core, {len(plugin_ns)} plugin/custom, {payload_kb} KB)",
+                    "Default WordPress inventory; presence is not a breach. Verify anonymous refusal on private routes",
+                    ", ".join(sensitive_ns[:10]),
                 )
             else:
                 add_check(
@@ -510,7 +760,7 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
                     "Exposure",
                     "P3",
                     "INFO",
-                    f"index hides internal namespaces ({len(ns_list)} listed, {payload_kb} KB; routes may still answer)",
+                    f"REST inventory: {len(ns_list)} namespaces ({len(core_ns)} core, {len(plugin_ns)} plugin/custom, {payload_kb} KB)",
                     "Hiding names from /wp-json/ does not block direct route requests",
                 )
 
@@ -532,13 +782,18 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
                 "P3",
                 "INFO",
                 f"{len(reachable)} of {len(sample_ns)} indexed namespaces answer 200 at their route",
-                "Verify each reachable route enforces authentication where data is private",
+                "Index/route discovery only — confirm private data endpoints return 401/403 when signed out",
                 ", ".join(statuses_preview),
             )
+            if any("mcp" in n.lower() for n in ns_list):
+                owner_review_notes.append("MCP namespace(s) listed in REST index — verify anonymous callers receive 401/403 on tool endpoints and review token scopes.")
         except json.JSONDecodeError:
             add_check(checks, "rest_index_exposure", "Exposure", "P3", "INFO", "Could not parse /wp-json/ index JSON", "Non-JSON or truncated response")
     else:
-        add_check(checks, "rest_index_exposure", "Exposure", "P3", "PASS", "Public /wp-json/ index restricted", f"HTTP {r_idx['status']}")
+        add_check(checks, "rest_index_exposure", "Exposure", "P3", "PASS", "Public /wp-json/ index not anonymously readable", f"HTTP {r_idx['status']}")
+
+    run_meta["rest_inventory"] = rest_inventory
+    run_meta["owner_review_notes"] = owner_review_notes
 
     # 5c. Target CMS check
     wp_detected = False
@@ -560,24 +815,24 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
         "Detected via /wp-json/ or /wp-login.php" if wp_detected else "Neither /wp-json/ nor /wp-login.php looked WordPress-shaped",
     )
 
-    # 6. Sitemap, robots.txt, privacy policy
+    # 6. Sitemap, robots.txt (SEO/housekeeping only — never security), privacy policy (not visible != absent)
     r_sm = http_request(base_url + "/sitemap.xml", method="HEAD", follow_redirects=False, timeout=timeout)
     r_smi = http_request(base_url + "/sitemap_index.xml", method="HEAD", follow_redirects=False, timeout=timeout)
     if r_sm["status"] == 200 or (r_sm["status"] in (301, 302) and "sitemap" in r_sm["headers"].get("location", "")):
-        add_check(checks, "sitemap_xml", "SEO", "P3", "PASS", "/sitemap.xml resolves cleanly", f"HTTP {r_sm['status']} {r_sm['headers'].get('location', '')}".strip())
+        add_check(checks, "sitemap_xml", "SEO / Housekeeping", "P3", "PASS", "/sitemap.xml resolves cleanly", f"HTTP {r_sm['status']} {r_sm['headers'].get('location', '')}".strip())
     elif r_smi["status"] == 200:
-        add_check(checks, "sitemap_xml", "SEO", "P3", "INFO", "/sitemap.xml missing but /sitemap_index.xml works", "Consider adding 301 redirect from /sitemap.xml to /sitemap_index.xml")
+        add_check(checks, "sitemap_xml", "SEO / Housekeeping", "P3", "INFO", "/sitemap.xml missing but /sitemap_index.xml works", "SEO housekeeping: consider 301 redirect from /sitemap.xml to /sitemap_index.xml")
     else:
-        add_check(checks, "sitemap_xml", "SEO", "P3", "WARN", "No sitemap found", f"/sitemap.xml={r_sm['status']}, /sitemap_index.xml={r_smi['status']}")
+        add_check(checks, "sitemap_xml", "SEO / Housekeeping", "P3", "INFO", "No standard sitemap visible from outside", f"/sitemap.xml={r_sm['status']}, /sitemap_index.xml={r_smi['status']}")
 
     r_robots = http_request(base_url + "/robots.txt", method="GET", follow_redirects=True, timeout=timeout)
     add_check(
         checks,
         "robots_txt",
-        "SEO",
+        "SEO / Housekeeping",
         "P3",
-        "PASS" if r_robots["status"] == 200 else "WARN",
-        "robots.txt present" if r_robots["status"] == 200 else f"robots.txt missing (HTTP {r_robots['status']})",
+        "PASS" if r_robots["status"] == 200 else "INFO",
+        "robots.txt present (crawler guidance only, not security)" if r_robots["status"] == 200 else f"robots.txt not visible (HTTP {r_robots['status']})",
         f"HTTP {r_robots['status']}",
     )
 
@@ -587,8 +842,8 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
         "privacy_policy",
         "Privacy",
         "P3",
-        "PASS" if r_priv["status"] == 200 else "WARN",
-        "Privacy Policy page resolves" if r_priv["status"] == 200 else f"Privacy Policy page missing (HTTP {r_priv['status']})",
+        "PASS" if r_priv["status"] == 200 else "INFO",
+        "Privacy Policy page visible at /privacy-policy/" if r_priv["status"] == 200 else "No privacy page visible from outside (checked /privacy-policy/)",
         f"HTTP {r_priv['status']}",
     )
 
@@ -828,22 +1083,111 @@ def summarize(checks: List[Dict[str, Any]]) -> Dict[str, int]:
     return counts
 
 
+def build_owner_review_list(checks: List[Dict[str, Any]], extra_notes: Optional[List[str]] = None) -> List[str]:
+    base_items = [
+        "WordPress core, plugin, and theme update status (not visible from outside).",
+        "Backups and restore testing (off-server copies cannot be confirmed externally).",
+        "Two-factor authentication (2FA) enrolment and login rate-limiting rules.",
+        "User roles, administrator accounts, and unused plugin/theme cleanup.",
+        "WAF/edge rules, server configuration, and security plugin settings.",
+    ]
+    seen = set(base_items)
+    items = list(base_items)
+    for note in (extra_notes or []):
+        if note not in seen:
+            items.append(note)
+            seen.add(note)
+    for c in checks:
+        cid = c["id"]
+        if cid == "wp_login_protection" and "no visible challenge" in c["title"].lower():
+            note = "Confirm whether login rate limiting and 2FA protect /wp-login.php."
+            if note not in seen:
+                items.append(note)
+                seen.add(note)
+        elif cid == "path_xmlrpc_php" and "old service door" in c["title"].lower():
+            note = "Confirm whether XML-RPC is needed (e.g. Jetpack or mobile app); disable it if unused."
+            if note not in seen:
+                items.append(note)
+                seen.add(note)
+        elif cid == "turnstile_detected" and "no visible anti-spam" in c["title"].lower():
+            note = "Confirm contact-form spam protection (hidden anti-spam cannot be verified without submitting)."
+            if note not in seen:
+                items.append(note)
+                seen.add(note)
+    return items
+
+
+def build_improvements_list(checks: List[Dict[str, Any]]) -> List[str]:
+    items: List[str] = []
+    for c in checks:
+        cid = c["id"]
+        if cid == "header_x_powered_by" and c["status"] == "INFO":
+            items.append(f"Strip low-impact version header(s): {c['evidence'] or c['detail']}")
+        elif cid == "header_x_xss_protection":
+            items.append("Remove obsolete X-XSS-Protection header (modern browsers ignore it).")
+        elif cid == "header_content_security_policy" and c["status"] in ("INFO", "WARN"):
+            items.append(f"{c['title']} — {c['detail']}")
+        elif cid in ("path_readme_html", "path_license_txt", "path_plugin_elementor_readme", "path_plugin_wpfm_readme") and c["status"] == "INFO" and "fingerprinting" in c["title"].lower():
+            items.append(f"{c['title']} (low-severity metadata note).")
+        elif c["category"] in ("SEO / Housekeeping", "Privacy") and c["status"] == "INFO":
+            items.append(f"{c['title']} ({c['category']}).")
+    return items
+
+
 def render_markdown(report: Dict[str, Any]) -> str:
     s = report["summary"]
+    hg = report.get("header_grade")
     lines = [
         f"# WordPress Security Audit — `{report['target']}`",
         "",
         f"- **Generated (UTC):** `{report['timestamp']}`",
+        f"- **Version:** `{report.get('version', VERSION)}`",
         f"- **Mode:** `{report['mode']}`",
         f"- **Canary:** `{report.get('canary_path', '')}` (`soft_404_host={report.get('soft_404_host', False)}`)",
         f"- **Summary:** `PASS={s['PASS']}` | `WARN={s['WARN']}` | `FAIL={s['FAIL']}` | `INFO={s['INFO']}`",
+    ]
+    if hg:
+        lines.append(f"- **Header Grade:** `{hg['grade']}` ({hg['points']}/{hg['max_points']}) — *{hg['label']}*")
+    lines.extend([
         "",
         f"> **Scope:** {report.get('scope_note', SCOPE_NOTE)}",
         f"> **Severity legend:** {report.get('severity_legend', SEVERITY_LEGEND)}",
         "",
+        "## Confirmed Findings",
+        "",
+    ])
+    confirmed = [c for c in report["checks"] if c["status"] in ("FAIL", "WARN")]
+    if confirmed:
+        for c in confirmed:
+            ev = f" (`{c['evidence']}`)" if c["evidence"] else ""
+            fix = get_remediation(c["id"], c["title"])
+            lines.append(f"- **[{c['priority']}] {c['status']} — {c['title']}**{ev}: {c['detail']}. **Fix:** {fix}")
+    else:
+        lines.append("- No confirmed external `FAIL` or `WARN` findings in this run.")
+
+    lines.extend(["", "## Needs Site-Owner Review", ""])
+    owner_items = report.get("owner_review") or []
+    if owner_items:
+        for note in owner_items:
+            lines.append(f"- {note}")
+    else:
+        lines.append("- Review updates, backups/restore, 2FA, user roles, and plugin/WAF settings inside WP Admin.")
+
+    lines.extend(["", "## Improvements & Housekeeping", ""])
+    improv_items = report.get("improvements") or []
+    if improv_items:
+        for note in improv_items:
+            lines.append(f"- {note}")
+    else:
+        lines.append("- No low-impact fingerprinting or SEO housekeeping notes.")
+
+    lines.extend([
+        "",
+        "## Full Check Table",
+        "",
         "| Priority | Status | Category | Check | Detail | Evidence |",
         "| :--- | :--- | :--- | :--- | :--- | :--- |",
-    ]
+    ])
     for c in report["checks"]:
         ev = c["evidence"].replace("|", "\\|")
         det = c["detail"].replace("|", "\\|")
@@ -901,6 +1245,9 @@ def main() -> int:
 
     mode_label = args.mode + ("+wp-auth" if args.wp_auth else "")
     action_plan = build_action_plan(checks)
+    header_grade = compute_header_grade(checks) if args.mode in ("external", "combined") else None
+    owner_review = build_owner_review_list(checks, run_meta.get("owner_review_notes"))
+    improvements = build_improvements_list(checks)
     report = {
         "tool": "wp-security-architect",
         "version": VERSION,
@@ -911,6 +1258,10 @@ def main() -> int:
         "canary_path": run_meta.get("canary_path", ""),
         "soft_404_host": run_meta.get("soft_404_host", False),
         "path_hashes": run_meta.get("path_hashes", {}),
+        "header_grade": header_grade,
+        "rest_inventory": run_meta.get("rest_inventory", {}),
+        "owner_review": owner_review,
+        "improvements": improvements,
         "scope_note": SCOPE_NOTE,
         "severity_legend": SEVERITY_LEGEND,
         "summary": summarize(checks),

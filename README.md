@@ -1,6 +1,7 @@
 # WP Security Architect
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/Version-1.4.0-10B981.svg)](CHANGELOG.md)
 [![WordPress](https://img.shields.io/badge/WordPress-6.0%2B%20%7C%207.x-21759B.svg)](#)
 [![Cloudflare](https://img.shields.io/badge/Edge-Cloudflare%20WAF%20%26%20DNS-F38020.svg)](#)
 [![Agent Skill Standard](https://img.shields.io/badge/AI%20Skill-Model%20Agnostic-0F172A.svg)](#)
