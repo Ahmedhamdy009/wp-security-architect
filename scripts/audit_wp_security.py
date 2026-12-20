@@ -197,10 +197,14 @@ def http_get_same_origin(
         if not loc:
             return res
         next_url = urllib.parse.urljoin(cur_url, loc)
+        parsed_cur = urllib.parse.urlparse(cur_url)
         parsed_next = urllib.parse.urlparse(next_url)
         next_host = parsed_next.hostname or ""
-        if require_https and parsed_next.scheme.lower() != "https":
-            return res
+        if require_https:
+            if parsed_next.scheme.lower() != "https":
+                return res
+            if (parsed_next.port or 443) != (parsed_cur.port or 443):
+                return res
         if not _same_site_host(orig_host, next_host):
             return res
         cur_url = next_url
@@ -227,18 +231,23 @@ def check_tls_expiry(base_url: str, timeout: int = DEFAULT_TIMEOUT) -> Optional[
         return {"error": str(exc)}
 
 
-def dns_doh_query(name: str, rtype: str, timeout: int = DEFAULT_TIMEOUT) -> List[str]:
+def dns_doh_query(name: str, rtype: str, timeout: int = DEFAULT_TIMEOUT) -> Optional[List[str]]:
+    """Return list of answers on success (empty if record absent), or None if DoH lookup failed."""
     encoded = urllib.parse.urlencode({"name": name, "type": rtype})
     url = f"https://cloudflare-dns.com/dns-query?{encoded}"
     res = http_request(url, headers={"Accept": "application/dns-json"}, follow_redirects=True, timeout=timeout)
     if res["status"] != 200 or not res["body"]:
-        return []
+        return None
     try:
         data = json.loads(res["body"])
+        if not isinstance(data, dict):
+            return None
         answers = data.get("Answer") or []
-        return [str(a.get("data", "")).strip() for a in answers if a.get("data")]
+        if not isinstance(answers, list):
+            return None
+        return [str(a.get("data", "")).strip() for a in answers if isinstance(a, dict) and a.get("data")]
     except json.JSONDecodeError:
-        return []
+        return None
 
 
 def dns_parent_candidates(host: str) -> List[str]:
@@ -449,10 +458,14 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
     run_meta: Dict[str, Any] = {}
     t_start = time.monotonic()
 
+    budget_state = {"reported": False}
+
     def budget_spent(remaining: int = 0) -> bool:
         if max_seconds > 0 and (time.monotonic() - t_start) >= max_seconds:
-            elapsed = round(time.monotonic() - t_start, 1)
-            add_check(checks, "audit_budget", "Availability", "P3", "WARN", f"audit stopped after {elapsed} s; {remaining} checks not run", f"Increase --max-seconds (current: {max_seconds})")
+            if not budget_state["reported"]:
+                elapsed = round(time.monotonic() - t_start, 1)
+                add_check(checks, "audit_budget", "Availability", "P3", "WARN", f"audit stopped after {elapsed} s; {remaining} checks not run", f"Increase --max-seconds (current: {max_seconds})")
+                budget_state["reported"] = True
             return True
         return False
 
@@ -495,7 +508,9 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
 
     # Low-impact version/platform disclosure headers (fingerprinting improvements, never headline risk)
     disclosed_hdrs = [f"{hn}: {hdrs[hn]}" for hn in VERSION_DISCLOSURE_HEADERS if hdrs.get(hn)]
-    if not disclosed_hdrs:
+    if home["status"] == 0:
+        add_check(checks, "header_x_powered_by", "Headers", "P3", "WARN", "Header check failed (no homepage response)", home["error"] or "Network error")
+    elif not disclosed_hdrs:
         add_check(checks, "header_x_powered_by", "Headers", "P3", "PASS", "No PHP or platform version headers exposed", "X-Powered-By / X-Platform absent")
     else:
         add_check(
@@ -842,6 +857,8 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
                 owner_review_notes.append("MCP namespace(s) listed in REST index — verify anonymous callers receive 401/403 on tool endpoints and review token scopes.")
         except (json.JSONDecodeError, ValueError, TypeError, AttributeError) as exc:
             add_check(checks, "rest_index_exposure", "Exposure", "P3", "INFO", "Could not parse /wp-json/ index JSON", f"Unexpected or non-JSON response: {exc}")
+    elif r_idx["status"] == 200 and not r_idx["body"]:
+        add_check(checks, "rest_index_exposure", "Exposure", "P3", "INFO", "Empty HTTP 200 response at /wp-json/", "Empty body is not evidence that the REST index is protected", "HTTP 200")
     elif r_idx["status"] == 0:
         add_check(checks, "rest_index_exposure", "Exposure", "P3", "WARN", "REST index probe failed (/wp-json/)", r_idx["error"] or "Network error")
     else:
@@ -871,7 +888,11 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
     )
 
     # 6. Sitemap, robots.txt (SEO/housekeeping only — never security), privacy policy (not visible != absent)
+    if budget_spent(7):
+        return checks, run_meta
     r_sm = http_request(base_url + "/sitemap.xml", method="HEAD", follow_redirects=False, timeout=timeout)
+    if budget_spent(6):
+        return checks, run_meta
     r_smi = http_request(base_url + "/sitemap_index.xml", method="HEAD", follow_redirects=False, timeout=timeout)
     if r_sm["status"] == 200 or (r_sm["status"] in (301, 302) and "sitemap" in r_sm["headers"].get("location", "")):
         add_check(checks, "sitemap_xml", "SEO / Housekeeping", "P3", "PASS", "/sitemap.xml resolves cleanly", f"HTTP {r_sm['status']} {r_sm['headers'].get('location', '')}".strip())
@@ -880,6 +901,8 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
     else:
         add_check(checks, "sitemap_xml", "SEO / Housekeeping", "P3", "INFO", "No standard sitemap visible from outside", f"/sitemap.xml={r_sm['status']}, /sitemap_index.xml={r_smi['status']}")
 
+    if budget_spent(5):
+        return checks, run_meta
     r_robots = http_request(base_url + "/robots.txt", method="GET", follow_redirects=True, timeout=timeout)
     add_check(
         checks,
@@ -891,6 +914,8 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
         f"HTTP {r_robots['status']}",
     )
 
+    if budget_spent(4):
+        return checks, run_meta
     r_priv = http_request(base_url + "/privacy-policy/", method="HEAD", follow_redirects=True, timeout=timeout)
     add_check(
         checks,
@@ -909,20 +934,32 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
     is_staging_dns = is_ip_target or any(apex_domain.lower().endswith(sfx) for sfx in (".sslip.io", ".nip.io", ".xip.io", ".local", ".test"))
     candidates = [] if is_ip_target else dns_parent_candidates(parsed_host)
     txt_apex = [] if is_staging_dns else dns_doh_query(apex_domain, "TXT", timeout=timeout)
-    spf_records = [r for r in txt_apex if "v=spf1" in r.lower()]
-    if spf_records:
-        add_check(checks, "dns_spf", "DNS", "P2", "PASS", "SPF record present", spf_records[0][:160])
+    if txt_apex is None:
+        add_check(checks, "dns_spf", "DNS", "P2", "WARN", "SPF lookup failed (DoH unreachable)", f"Could not query TXT for {apex_domain}; record presence unconfirmed")
     elif is_staging_dns:
         add_check(checks, "dns_spf", "DNS", "P2", "INFO", "SPF check deferred (staging/wildcard domain)", f"Configure v=spf1 once production domain replaces {apex_domain}")
     else:
-        add_check(checks, "dns_spf", "DNS", "P2", "WARN", "SPF record missing", f"No v=spf1 TXT record on {apex_domain}")
+        spf_records = [r for r in txt_apex if "v=spf1" in r.lower()]
+        if spf_records:
+            add_check(checks, "dns_spf", "DNS", "P2", "PASS", "SPF record present", spf_records[0][:160])
+        else:
+            add_check(checks, "dns_spf", "DNS", "P2", "WARN", "SPF record missing", f"No v=spf1 TXT record on {apex_domain}")
 
+    if budget_spent(3):
+        return checks, run_meta
     dmarc_records: List[str] = []
     dmarc_trace: List[str] = []
+    dmarc_lookup_failed = False
     if not is_staging_dns:
         for cand in candidates:
+            if budget_spent(3):
+                return checks, run_meta
             qname = f"_dmarc.{cand}"
             ans = dns_doh_query(qname, "TXT", timeout=timeout)
+            if ans is None:
+                dmarc_lookup_failed = True
+                dmarc_trace.append(f"{qname} (lookup failed)")
+                continue
             if ans:
                 dmarc_records = ans
                 dmarc_trace.append(f"{qname} {ans[0][:80]}")
@@ -932,6 +969,8 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
     if not dmarc_records:
         if is_staging_dns:
             add_check(checks, "dns_dmarc", "DNS", "P2", "INFO", "DMARC check deferred (staging/wildcard domain)", f"Configure _dmarc once production domain replaces {apex_domain}")
+        elif dmarc_lookup_failed:
+            add_check(checks, "dns_dmarc", "DNS", "P2", "WARN", "DMARC lookup failed (DoH unreachable)", f"Could not query _dmarc for {', '.join(candidates)}; record presence unconfirmed", dmarc_ev)
         else:
             add_check(checks, "dns_dmarc", "DNS", "P2", "FAIL", "DMARC record missing", f"No _dmarc TXT record on {', '.join(candidates)}", dmarc_ev)
     else:
@@ -943,11 +982,19 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
         else:
             add_check(checks, "dns_dmarc", "DNS", "P2", "WARN", "DMARC in monitor-only mode (p=none)", "Upgrade to p=quarantine after verifying outbound SMTP/DKIM", dmarc_ev)
 
+    if budget_spent(2):
+        return checks, run_meta
     caa_records: List[str] = []
     caa_source = ""
+    caa_lookup_failed = False
     if not is_staging_dns:
         for cand in candidates:
+            if budget_spent(2):
+                return checks, run_meta
             ans = dns_doh_query(cand, "CAA", timeout=timeout)
+            if ans is None:
+                caa_lookup_failed = True
+                continue
             if ans:
                 caa_records = ans
                 caa_source = cand
@@ -956,11 +1003,17 @@ def audit_external(base_url: str, apex_domain: str, timeout: int, max_seconds: i
         add_check(checks, "dns_caa", "DNS", "P2", "PASS", "CAA record present", ", ".join(caa_records)[:160], caa_source)
     elif is_staging_dns:
         add_check(checks, "dns_caa", "DNS", "P2", "INFO", "CAA check deferred (staging/wildcard domain)", f"Add CAA record once production domain replaces {apex_domain}")
+    elif caa_lookup_failed:
+        add_check(checks, "dns_caa", "DNS", "P2", "WARN", "CAA lookup failed (DoH unreachable)", f"Could not query CAA for {', '.join(candidates)}; record presence unconfirmed")
     else:
         add_check(checks, "dns_caa", "DNS", "P2", "WARN", "CAA record missing", f"Add CAA record (e.g., 0 issue \"letsencrypt.org\") on {apex_domain}")
 
+    if budget_spent(1):
+        return checks, run_meta
     mx_records = [] if is_staging_dns else dns_doh_query(apex_domain, "MX", timeout=timeout)
-    if mx_records:
+    if mx_records is None:
+        add_check(checks, "dns_mx", "DNS", "P3", "WARN", "MX lookup failed (DoH unreachable)", f"Could not query MX for {apex_domain}")
+    elif mx_records:
         add_check(checks, "dns_mx", "DNS", "P3", "PASS", "MX records present", ", ".join(mx_records)[:160])
     else:
         add_check(checks, "dns_mx", "DNS", "P3", "INFO", "No MX records on apex", "Normal if domain does not receive email")
@@ -1160,7 +1213,7 @@ def build_owner_review_list(checks: List[Dict[str, Any]], extra_notes: Optional[
     for c in checks:
         cid = c["id"]
         if cid == "wp_login_protection" and "no visible challenge" in c["title"].lower():
-            note = "Confirm whether login rate limiting and 2FA protect /wp-login.php."
+            note = f"Confirm whether login rate limiting and 2FA protect /wp-login.php. Fix: {REMEDIATION_MAP['wp_login_protection']}"
             if note not in seen:
                 items.append(note)
                 seen.add(note)

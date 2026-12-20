@@ -183,7 +183,17 @@ class TestV140BriefAcceptance(unittest.TestCase):
         self.assertEqual(st_ok, "PASS")
 
     def test_malformed_wp_json_index_does_not_crash(self):
-        payloads = [b"[]", b'"ok"', b'{"namespaces": 5}', b'{"namespaces": [{"a": 1}]}']
+        payloads = [
+            b"[]",
+            b'"ok"',
+            b"null",
+            b"12345",
+            b"<html>error</html>",
+            b'{"namespaces": 5}',
+            b'{"namespaces": "wp/v2"}',
+            b'{"namespaces": [{"a": 1}]}',
+            b"",
+        ]
         for payload in payloads:
             class MalformedHandler(http.server.BaseHTTPRequestHandler):
                 def log_message(self, format, *args):  # noqa: A002
@@ -216,6 +226,7 @@ class TestV140BriefAcceptance(unittest.TestCase):
                         rep = json.load(f)
                     by_id = {c["id"]: c for c in rep["checks"]}
                     self.assertIn("rest_index_exposure", by_id)
+                    self.assertNotEqual(by_id["rest_index_exposure"]["status"], "PASS", f"Malformed/empty /wp-json/ body {payload!r} must not report PASS")
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -266,9 +277,39 @@ class TestV140BriefAcceptance(unittest.TestCase):
             s.bind(("127.0.0.1", 0))
             dead_port = s.getsockname()[1]
         checks, _ = auditor.audit_external(f"http://127.0.0.1:{dead_port}", "127.0.0.1", timeout=1, max_seconds=15)
-        by_id = {c["id"]: c for c in checks}
-        for cid in ("user_enum_author_query", "user_enum_author_sitemap", "oembed_author_leak", "rest_index_exposure"):
-            self.assertNotEqual(by_id[cid]["status"], "PASS", f"{cid} must not report PASS when request failed")
+        for c in checks:
+            self.assertNotEqual(c["status"], "PASS", f"{c['id']} must not report PASS when target is unreachable")
+
+    def test_dns_doh_failure_reports_warn_not_fail(self):
+        orig_doh = auditor.dns_doh_query
+        auditor.dns_doh_query = lambda name, rtype, timeout=15: None
+        try:
+            class OkHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):  # noqa: A002
+                    return
+
+                def do_HEAD(self):
+                    self.send_response(404)
+                    self.end_headers()
+
+                def do_GET(self):
+                    self.send_response(404)
+                    self.end_headers()
+
+            srv, url = _serve_custom(OkHandler)
+            try:
+                checks, _ = auditor.audit_external(url, "example.com", timeout=2, max_seconds=15)
+                by_id = {c["id"]: c for c in checks}
+                self.assertEqual(by_id["dns_dmarc"]["status"], "WARN")
+                self.assertIn("lookup failed", by_id["dns_dmarc"]["title"].lower())
+                self.assertEqual(by_id["dns_spf"]["status"], "WARN")
+                self.assertEqual(by_id["dns_caa"]["status"], "WARN")
+                self.assertEqual(by_id["dns_mx"]["status"], "WARN")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            auditor.dns_doh_query = orig_doh
 
 
 if __name__ == "__main__":
